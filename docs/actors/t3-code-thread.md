@@ -12,7 +12,7 @@ tags:
 
 ## Actor
 
-The `T3 Code thread` is an agent thread running in T3 Code, identified by its thread id. It is the one who uses `t3-signal`, and it is the primary user.
+The `T3 Code thread` is an agent thread running in T3 Code, identified by its thread id. It uses `t3-signal`, and it is the primary user.
 
 - It decides which sources it wants to be told about and which it no longer wants to be told about.
 - It reads the notifications that the daemon posts into it.
