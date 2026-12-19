@@ -1,13 +1,15 @@
 //! Integration tests of the T3 Code I/O adapter against a fake MCP server on a local port.
 //!
 //! Covers `REQ-T3-01`–`REQ-T3-06`, the retry and failure-line behavior of `REQ-WATCH-05`
-//! under paused time, untrusted/malformed MCP server responses, and bearer-token redaction.
+//! under paused time, thread identity checks, retry eligibility revalidation, bounded incremental
+//! response and SSE streaming, untrusted/malformed MCP server responses, and reflected bearer
+//! token redaction.
 
 mod fake_mcp;
 
 use std::time::{Duration, Instant as WallInstant};
 
-use fake_mcp::{FakeMcpServer, FakeThread, SendBehavior};
+use fake_mcp::{FakeMcpServer, FakeThread, InitializedBehavior, SendBehavior};
 use t3_signal_core::{
     Change, Delivery, MAX_MESSAGE_LEN, RETRY_COUNT, Source, SourceState, Subscription,
     Subscriptions, Target, ThreadId, UtcTimestamp, decide, retry_waits,
@@ -132,7 +134,7 @@ async fn req_t3_02_notification_is_one_t3_thread_send_with_fixed_format_message(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn req_t3_03_every_post_goes_through_t3_code_mcp_server() {
     let server = FakeMcpServer::start(TEST_TOKEN).await;
     server.add_thread(FakeThread::writable(
@@ -140,7 +142,7 @@ async fn req_t3_03_every_post_goes_through_t3_code_mcp_server() {
         RuntimeMode::Auto,
         InteractionMode::Default,
     ));
-    // Verify both SSE responses and automatic re-init on expired session go through the MCP path.
+    // First send expires the session; the scheduled retry re-initializes and receives an SSE reply.
     server.push_send_behaviors([SendBehavior::ExpireSessionOnce, SendBehavior::AcceptSse]);
 
     let adapter = adapter_for(
@@ -155,6 +157,18 @@ async fn req_t3_03_every_post_goes_through_t3_code_mcp_server() {
     let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
     assert_eq!(receipt.ack.delivery, "queued");
     assert!(stderr.is_empty());
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sends[1].received_at.duration_since(sends[0].received_at),
+        Duration::from_secs(1),
+        "session expiry retry must be scheduled through the delivery backoff loop"
+    );
+    assert_eq!(
+        sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"],
+        sends[1].tool_arguments.as_ref().unwrap()["clientRequestId"]
+    );
 
     let requests = server.recorded_requests();
     assert!(
@@ -171,11 +185,12 @@ async fn req_t3_03_every_post_goes_through_t3_code_mcp_server() {
         [
             "initialize",
             "notifications/initialized",
-            "tools/call", // t3_thread_read
-            "tools/call", // t3_thread_send -> 404 expired session
-            "initialize", // re-init
+            "tools/call", // t3_thread_read (attempt 0)
+            "tools/call", // t3_thread_send -> 404 expired session (attempt 0)
+            "initialize", // re-init on scheduled retry (attempt 1)
             "notifications/initialized",
-            "tools/call", // t3_thread_send -> SSE accept
+            "tools/call", // t3_thread_read (attempt 1 revalidation)
+            "tools/call", // t3_thread_send -> SSE accept (attempt 1)
         ]
     );
 
@@ -492,86 +507,6 @@ async fn req_t3_06_overlong_message_is_rejected_without_posting() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unreachable_mcp_server_and_failing_stderr_writer_return_named_errors() {
-    // Bind and immediately drop a local listener to obtain an unused localhost port.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unused_addr = listener.local_addr().unwrap();
-    drop(listener);
-
-    let cfg = T3CodeConfig::new(&format!("http://{unused_addr}/mcp"), TEST_TOKEN)
-        .unwrap()
-        .with_daemon_modes(ThreadModes::new(
-            RuntimeMode::Auto,
-            InteractionMode::Default,
-        ))
-        .with_initial_retry_wait(Duration::from_secs(1))
-        .with_request_timeout(None);
-    let adapter = T3CodeAdapter::new(cfg).unwrap();
-    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T1");
-
-    let mut stderr = Vec::new();
-    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
-    assert!(matches!(err, T3CodeError::Transport(_)));
-    assert_eq!(
-        String::from_utf8(stderr).unwrap(),
-        format!("{}\n", delivery.failure().line())
-    );
-
-    // A failing stderr writer returns FailureRecordWrite rather than panicking.
-    struct FailingWriter;
-    impl std::io::Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "closed",
-            ))
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let err2 = adapter
-        .deliver(&delivery, &mut FailingWriter)
-        .await
-        .unwrap_err();
-    assert!(matches!(err2, T3CodeError::FailureRecordWrite { .. }));
-}
-
-#[tokio::test]
-async fn req_t3_05_read_only_parent_chain_exceeding_max_hops_is_refused() {
-    let server = FakeMcpServer::start(TEST_TOKEN).await;
-    let total = t3_signal_t3code::MAX_PARENT_HOPS + 2;
-    for i in 0..total {
-        let next = format!("T-hop-{}", i + 1);
-        server.add_thread(FakeThread::read_only(
-            format!("T-hop-{i}"),
-            RuntimeMode::Auto,
-            InteractionMode::Default,
-            Some(&next),
-        ));
-    }
-    server.add_thread(FakeThread::writable(
-        format!("T-hop-{total}"),
-        RuntimeMode::Auto,
-        InteractionMode::Default,
-    ));
-
-    let adapter = adapter_for(
-        &server,
-        Some(ThreadModes::new(
-            RuntimeMode::Auto,
-            InteractionMode::Default,
-        )),
-    );
-    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-hop-0");
-    let mut stderr = Vec::new();
-    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
-    assert!(matches!(err, T3CodeError::ParentDepthExceeded { .. }));
-    assert_eq!(server.send_calls().len(), 0);
-}
-
-#[tokio::test(start_paused = true)]
 async fn req_watch_05_rejected_delivery_retries_three_times_with_exponential_backoff_and_writes_failure_line()
  {
     let server = FakeMcpServer::start(TEST_TOKEN).await;
@@ -656,6 +591,578 @@ async fn req_watch_05_rejected_delivery_retries_three_times_with_exponential_bac
         "delivery failed: source github, target owner/repo, thread T1"
     );
     assert_eq!(subscriptions, snapshot);
+}
+
+#[tokio::test(start_paused = true)]
+async fn req_watch_05_session_expiry_counts_against_retry_budget() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-expire",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::ExpireSessionOnce);
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-expire");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+    assert!(matches!(err, T3CodeError::HttpStatus { status: 404, .. }));
+
+    // Exactly 4 calls total (initial + 3 retries), no silent inner retries.
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 1 + RETRY_COUNT);
+    let observed_waits: Vec<Duration> = sends
+        .windows(2)
+        .map(|pair| pair[1].received_at.duration_since(pair[0].received_at))
+        .collect();
+    assert_eq!(
+        observed_waits,
+        [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4)
+        ]
+    );
+
+    let first_id = sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"]
+        .as_str()
+        .unwrap();
+    for call in &sends[1..] {
+        assert_eq!(
+            call.tool_arguments.as_ref().unwrap()["clientRequestId"]
+                .as_str()
+                .unwrap(),
+            first_id
+        );
+    }
+
+    let stderr_text = String::from_utf8(stderr).unwrap();
+    assert_eq!(stderr_text.lines().count(), 1);
+    assert_eq!(stderr_text, format!("{}\n", delivery.failure().line()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn req_t3_01_05_mismatched_thread_read_id_is_rejected_without_sending() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    // Server returns metadata for OTHER when asked to read T-read.
+    server.add_thread_under_key(
+        "T-read",
+        FakeThread::writable("OTHER", RuntimeMode::Auto, InteractionMode::Default),
+    );
+    // Also test a mismatched readOnly record that would otherwise redirect to an unrelated parent.
+    server.add_thread(FakeThread::writable(
+        "UNRELATED-PARENT",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.add_thread_under_key(
+        "T-read-ro",
+        FakeThread::read_only(
+            "OTHER-RO",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+            Some("UNRELATED-PARENT"),
+        ),
+    );
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+
+    for tid in ["T-read", "T-read-ro"] {
+        let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", tid);
+        let mut stderr = Vec::new();
+        let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                T3CodeError::InvalidToolPayload {
+                    tool: "t3_thread_read",
+                    ..
+                }
+            ),
+            "tid {tid}: got {err:?}"
+        );
+        assert_eq!(
+            server.send_calls().len(),
+            0,
+            "no t3_thread_send may occur on mismatched t3_thread_read id ({tid})"
+        );
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("{}\n", delivery.failure().line())
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn req_t3_01_mismatched_send_acknowledgement_thread_id_is_rejected_and_retried() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-ack",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::AcceptWithThreadId("OTHER".to_string()));
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-ack");
+
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+    assert!(matches!(
+        err,
+        T3CodeError::InvalidToolPayload {
+            tool: "t3_thread_send",
+            ..
+        }
+    ));
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 1 + RETRY_COUNT);
+    let observed_waits: Vec<Duration> = sends
+        .windows(2)
+        .map(|pair| pair[1].received_at.duration_since(pair[0].received_at))
+        .collect();
+    assert_eq!(observed_waits, retry_waits(Duration::from_secs(1)));
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("{}\n", delivery.failure().line())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn req_t3_05_retry_revalidates_mode_increase_and_newly_read_only_target() {
+    // 1) Mode increase between attempt 0 and retry 1: auto -> full-access under auto ceiling.
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-grow",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::Fail503AndMutateThread(FakeThread::writable(
+            "T-grow",
+            RuntimeMode::FullAccess,
+            InteractionMode::Default,
+        )),
+        SendBehavior::AcceptJson,
+    ]);
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, d_grow) = make_delivery(Source::Github, "owner/repo", "T-grow");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&d_grow, &mut stderr).await.unwrap_err();
+    assert!(matches!(err, T3CodeError::ModesExceedDaemon { .. }));
+    assert_eq!(
+        server.send_calls().len(),
+        1,
+        "must not resend once target mode exceeds daemon ceiling"
+    );
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("{}\n", d_grow.failure().line())
+    );
+
+    // 2) Target becomes readOnly with a parent between attempt 0 and retry 1: must neither resend
+    //    to the readOnly thread nor post a duplicate to a different destination thread.
+    let server2 = FakeMcpServer::start(TEST_TOKEN).await;
+    server2.add_thread(FakeThread::writable(
+        "T-parent",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server2.add_thread(FakeThread::writable(
+        "T-flip",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server2.push_send_behaviors([
+        SendBehavior::Fail503AndMutateThread(FakeThread::read_only(
+            "T-flip",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+            Some("T-parent"),
+        )),
+        SendBehavior::AcceptJson,
+    ]);
+    let adapter2 = adapter_for(
+        &server2,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs2, d_flip) = make_delivery(Source::Github, "owner/repo", "T-flip");
+    let mut stderr2 = Vec::new();
+    let err2 = adapter2.deliver(&d_flip, &mut stderr2).await.unwrap_err();
+    assert!(matches!(
+        err2,
+        T3CodeError::TargetChangedOnRetry {
+            ref previous,
+            ref current,
+            ..
+        } if previous.as_str() == "T-flip" && current.as_str() == "T-parent"
+    ));
+    assert_eq!(
+        server2.send_calls().len(),
+        1,
+        "must not send again to readOnly thread or duplicate to parent"
+    );
+    assert_eq!(
+        String::from_utf8(stderr2).unwrap(),
+        format!("{}\n", d_flip.failure().line())
+    );
+
+    // 3) Target becomes readOnly without parent between attempt 0 and retry 1.
+    let server3 = FakeMcpServer::start(TEST_TOKEN).await;
+    server3.add_thread(FakeThread::writable(
+        "T-flip-orphan",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server3.push_send_behaviors([
+        SendBehavior::Fail503AndMutateThread(FakeThread::read_only(
+            "T-flip-orphan",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+            None,
+        )),
+        SendBehavior::AcceptJson,
+    ]);
+    let adapter3 = adapter_for(
+        &server3,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs3, d_orphan) = make_delivery(Source::Github, "owner/repo", "T-flip-orphan");
+    let mut stderr3 = Vec::new();
+    let err3 = adapter3.deliver(&d_orphan, &mut stderr3).await.unwrap_err();
+    assert!(matches!(err3, T3CodeError::ReadOnlyWithoutParent { .. }));
+    assert_eq!(server3.send_calls().len(), 1);
+    assert_eq!(
+        String::from_utf8(stderr3).unwrap(),
+        format!("{}\n", d_orphan.failure().line())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_chunked_responses_without_content_length_return_response_too_large() {
+    let max_bytes = 8 * 1024;
+    let oversized_bytes = 32 * 1024;
+
+    // 1) Oversized chunked HTTP 200 JSON body on t3_thread_send.
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T1",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::OversizedChunked {
+        status: 200,
+        content_type: "application/json".to_string(),
+        total_bytes: oversized_bytes,
+    });
+    let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T1");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+    assert!(matches!(
+        err,
+        T3CodeError::ResponseTooLarge { max_bytes: limit } if limit == max_bytes
+    ));
+    assert_eq!(server.send_calls().len(), 1 + RETRY_COUNT);
+
+    // 2) Oversized chunked SSE stream on t3_thread_send.
+    let server_sse = FakeMcpServer::start(TEST_TOKEN).await;
+    server_sse.add_thread(FakeThread::writable(
+        "T1",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server_sse.set_default_send(SendBehavior::OversizedChunked {
+        status: 200,
+        content_type: "text/event-stream".to_string(),
+        total_bytes: oversized_bytes,
+    });
+    let cfg_sse = T3CodeConfig::new(&server_sse.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter_sse = T3CodeAdapter::new(cfg_sse).unwrap();
+    let mut stderr_sse = Vec::new();
+    let err_sse = adapter_sse
+        .deliver(&delivery, &mut stderr_sse)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_sse,
+        T3CodeError::ResponseTooLarge { max_bytes: limit } if limit == max_bytes
+    ));
+
+    // 3) Oversized chunked error body on notifications/initialized.
+    let server_init = FakeMcpServer::start(TEST_TOKEN).await;
+    server_init.set_initialized_behavior(InitializedBehavior::OversizedChunkedError {
+        status: 500,
+        total_bytes: oversized_bytes,
+    });
+    let cfg_init = T3CodeConfig::new(&server_init.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter_init = T3CodeAdapter::new(cfg_init).unwrap();
+    let mut stderr_init = Vec::new();
+    let err_init = adapter_init
+        .deliver(&delivery, &mut stderr_init)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_init,
+        T3CodeError::ResponseTooLarge { max_bytes: limit } if limit == max_bytes
+    ));
+    assert_eq!(server_init.send_calls().len(), 0);
+}
+
+#[tokio::test]
+async fn sse_stream_kept_open_after_matching_event_completes_without_timeout_or_retry() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-sse-open",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::AcceptSseKeepOpen);
+
+    // Use a real short request timeout: if SSE waited for EOF, this would time out and retry.
+    let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_millis(50))
+        .with_request_timeout(Some(Duration::from_millis(500)));
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-sse-open");
+
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert_eq!(receipt.delivered_thread.as_str(), "T-sse-open");
+    assert_eq!(receipt.ack.delivery, "queued");
+    assert!(stderr.is_empty());
+    assert_eq!(
+        server.send_calls().len(),
+        1,
+        "keep-open SSE stream must complete on the matching event without timing out or retrying"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reflected_bearer_token_is_redacted_from_display_and_debug_errors() {
+    // 1) Reflected token in HTTP 401 body (including straddling the 512-byte excerpt boundary).
+    let server_401 = FakeMcpServer::start("different-expected-token").await;
+    let boundary_padding = "p".repeat(500);
+    server_401.set_unauthorized_body(format!(
+        "rejected bearer {TEST_TOKEN} {boundary_padding}{TEST_TOKEN}"
+    ));
+    let adapter_401 = adapter_for(
+        &server_401,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T1");
+    let mut stderr = Vec::new();
+    let err_401 = adapter_401
+        .deliver(&delivery, &mut stderr)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_401,
+        T3CodeError::HttpStatus { status: 401, .. }
+    ));
+    assert!(!format!("{err_401}").contains(TEST_TOKEN));
+    assert!(!format!("{err_401:?}").contains(TEST_TOKEN));
+    assert!(format!("{err_401}").contains("<redacted>"));
+
+    // 2) Reflected token in JSON-RPC error message and MCP tool error code/message.
+    let reflected_behaviors = [
+        SendBehavior::JsonRpcError {
+            code: -32000,
+            message: format!("auth failed for {TEST_TOKEN}"),
+        },
+        SendBehavior::ToolError {
+            code: Some(format!("err_{TEST_TOKEN}")),
+            message: format!("denied token {TEST_TOKEN}"),
+        },
+    ];
+    for behavior in reflected_behaviors {
+        let server = FakeMcpServer::start(TEST_TOKEN).await;
+        server.add_thread(FakeThread::writable(
+            "T1",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ));
+        server.set_default_send(behavior);
+        let adapter = adapter_for(
+            &server,
+            Some(ThreadModes::new(
+                RuntimeMode::Auto,
+                InteractionMode::Default,
+            )),
+        );
+        let mut buf = Vec::new();
+        let err = adapter.deliver(&delivery, &mut buf).await.unwrap_err();
+        assert!(!format!("{err}").contains(TEST_TOKEN));
+        assert!(!format!("{err:?}").contains(TEST_TOKEN));
+        assert!(format!("{err}").contains("<redacted>"));
+    }
+
+    // 3) Reflected token in notifications/initialized HTTP 500 error body.
+    let server_init = FakeMcpServer::start(TEST_TOKEN).await;
+    server_init.set_initialized_behavior(InitializedBehavior::HttpError {
+        status: 500,
+        body: format!("init failed with {TEST_TOKEN}"),
+    });
+    let adapter_init = adapter_for(
+        &server_init,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let mut buf_init = Vec::new();
+    let err_init = adapter_init
+        .deliver(&delivery, &mut buf_init)
+        .await
+        .unwrap_err();
+    assert!(!format!("{err_init}").contains(TEST_TOKEN));
+    assert!(!format!("{err_init:?}").contains(TEST_TOKEN));
+    assert!(format!("{err_init}").contains("<redacted>"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_mcp_server_and_failing_stderr_writer_return_named_errors() {
+    // Bind and immediately drop a local listener to obtain an unused localhost port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = T3CodeConfig::new(&format!("http://{unused_addr}/mcp"), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None);
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T1");
+
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+    assert!(matches!(err, T3CodeError::Transport(_)));
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("{}\n", delivery.failure().line())
+    );
+
+    // A failing stderr writer returns FailureRecordWrite rather than panicking.
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let err2 = adapter
+        .deliver(&delivery, &mut FailingWriter)
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, T3CodeError::FailureRecordWrite { .. }));
+}
+
+#[tokio::test]
+async fn req_t3_05_read_only_parent_chain_exceeding_max_hops_is_refused() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    let total = t3_signal_t3code::MAX_PARENT_HOPS + 2;
+    for i in 0..total {
+        let next = format!("T-hop-{}", i + 1);
+        server.add_thread(FakeThread::read_only(
+            format!("T-hop-{i}"),
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+            Some(&next),
+        ));
+    }
+    server.add_thread(FakeThread::writable(
+        format!("T-hop-{total}"),
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-hop-0");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+    assert!(matches!(err, T3CodeError::ParentDepthExceeded { .. }));
+    assert_eq!(server.send_calls().len(), 0);
 }
 
 #[tokio::test(start_paused = true)]

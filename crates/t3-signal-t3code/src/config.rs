@@ -25,6 +25,9 @@ pub const DEFAULT_INITIAL_RETRY_WAIT: Duration = Duration::from_secs(1);
 /// Default per-request HTTP timeout for calls to the T3 Code MCP server.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum number of response bytes buffered from the T3 Code MCP server (1 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// A validated bearer token whose value is never exposed in [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct BearerToken(String);
@@ -56,6 +59,15 @@ impl BearerToken {
             .map_err(|_| ConfigError::InvalidBearerToken)?;
         header.set_sensitive(true);
         Ok(header)
+    }
+
+    /// Replaces any occurrence of the bearer token in `text` with `<redacted>`.
+    #[must_use]
+    pub(crate) fn redact(&self, text: &str) -> String {
+        if self.0.is_empty() || !text.contains(&self.0) {
+            return text.to_string();
+        }
+        text.replace(&self.0, "<redacted>")
     }
 }
 
@@ -100,6 +112,9 @@ pub struct T3CodeConfig {
     pub initial_retry_wait: Duration,
     /// Optional per-request HTTP timeout. Defaults to [`DEFAULT_REQUEST_TIMEOUT`].
     pub request_timeout: Option<Duration>,
+    /// Maximum number of response bytes read from the MCP server per HTTP call. Defaults to
+    /// [`DEFAULT_MAX_RESPONSE_BYTES`].
+    pub max_response_bytes: usize,
 }
 
 impl T3CodeConfig {
@@ -124,6 +139,7 @@ impl T3CodeConfig {
             send_mode: SendMode::Auto,
             initial_retry_wait: DEFAULT_INITIAL_RETRY_WAIT,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
 
@@ -191,6 +207,13 @@ impl T3CodeConfig {
         self.request_timeout = timeout;
         self
     }
+
+    /// Sets the maximum number of response bytes buffered per HTTP call.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +227,10 @@ mod tests {
         let debug = format!("{token:?}");
         assert!(!debug.contains(secret));
         assert_eq!(debug, "BearerToken(<redacted>)");
+        assert_eq!(
+            token.redact(&format!("echoed {secret} twice {secret}")),
+            "echoed <redacted> twice <redacted>"
+        );
     }
 
     #[test]

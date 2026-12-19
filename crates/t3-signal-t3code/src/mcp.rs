@@ -3,10 +3,14 @@
 //! Speaks the confirmed T3 Code MCP Streamable HTTP protocol:
 //! 1. `initialize` (`protocolVersion: "2025-06-18"`), capturing `Mcp-Session-Id`.
 //! 2. `notifications/initialized` with `Mcp-Session-Id`.
-//! 3. `tools/call` with `Mcp-Session-Id`, handling both `application/json` and `text/event-stream`
-//!    responses and re-initializing once if a session expires.
+//! 3. `tools/call` with `Mcp-Session-Id`, reading both `application/json` and `text/event-stream`
+//!    responses incrementally under a strict byte bound and finishing SSE as soon as the matching
+//!    complete event arrives.
 //!
-//! Every untrusted server response is parsed into named [`T3CodeError`] variants with zero panics.
+//! When a server reports an expired session, the client invalidates its cached session and returns
+//! the error to the caller so the delivery loop accounts for the rejection within its retry budget.
+//! Every untrusted server response is parsed into named [`T3CodeError`] variants with zero panics
+//! and with any reflected bearer token redacted before formatting or returning errors.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +21,7 @@ use t3_signal_core::ThreadId;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::config::{SendMode, T3CodeConfig};
+use crate::config::{BearerToken, SendMode, T3CodeConfig};
 use crate::error::{ConfigError, T3CodeError};
 use crate::modes::{InteractionMode, RuntimeMode, ThreadInfo, ThreadModes};
 
@@ -53,8 +57,10 @@ struct SessionState {
 pub(crate) struct McpClient {
     http: reqwest::Client,
     endpoint: Url,
+    bearer_token: BearerToken,
     auth_header: HeaderValue,
     environment_id: Option<String>,
+    max_response_bytes: usize,
     next_id: AtomicU64,
     session: Mutex<SessionState>,
 }
@@ -70,8 +76,10 @@ impl McpClient {
         Ok(Self {
             http,
             endpoint: config.endpoint.clone(),
+            bearer_token: config.bearer_token.clone(),
             auth_header,
             environment_id: config.environment_id.clone(),
+            max_response_bytes: config.max_response_bytes,
             next_id: AtomicU64::new(1),
             session: Mutex::new(SessionState::default()),
         })
@@ -115,6 +123,14 @@ impl McpClient {
                 detail: "response thread.threadId was empty".to_string(),
             }
         })?;
+        if parsed_thread_id != *thread_id {
+            return Err(self.redact_error(T3CodeError::InvalidToolPayload {
+                tool: "t3_thread_read",
+                detail: format!(
+                    "response thread.threadId {parsed_thread_id} did not match requested threadId {thread_id}"
+                ),
+            }));
+        }
         let parent_thread_id =
             match payload.thread.parent_thread_id {
                 Some(parent) if !parent.is_empty() => Some(ThreadId::new(parent).map_err(
@@ -168,6 +184,14 @@ impl McpClient {
                 tool: "t3_thread_send",
                 detail: "response threadId was empty".to_string(),
             })?;
+        if ack_thread != *thread_id {
+            return Err(self.redact_error(T3CodeError::InvalidToolPayload {
+                tool: "t3_thread_send",
+                detail: format!(
+                    "response threadId {ack_thread} did not match sent threadId {thread_id}"
+                ),
+            }));
+        }
         Ok(SendAck {
             thread_id: ack_thread,
             message_id: payload.message_id,
@@ -183,24 +207,32 @@ impl McpClient {
         tool: &'static str,
         arguments: Value,
     ) -> Result<T, T3CodeError> {
-        let session_id = self.ensure_session(false).await?;
+        let session_id = self.ensure_session().await?;
         match self
             .call_tool_once(tool, &arguments, session_id.as_deref())
             .await
         {
             Ok(value) => Ok(value),
-            Err(err) if session_id.is_some() && is_session_expired_error(&err) => {
-                let refreshed = self.ensure_session(true).await?;
-                self.call_tool_once(tool, &arguments, refreshed.as_deref())
-                    .await
+            Err(err) => {
+                if session_id.is_some() && is_session_expired_error(&err) {
+                    self.invalidate_session(&session_id).await;
+                }
+                Err(self.redact_error(err))
             }
-            Err(err) => Err(err),
         }
     }
 
-    async fn ensure_session(&self, force_reinit: bool) -> Result<Option<String>, T3CodeError> {
+    async fn invalidate_session(&self, expired: &Option<String>) {
         let mut guard = self.session.lock().await;
-        if guard.initialized && !force_reinit {
+        if guard.session_id == *expired {
+            guard.initialized = false;
+            guard.session_id = None;
+        }
+    }
+
+    async fn ensure_session(&self) -> Result<Option<String>, T3CodeError> {
+        let mut guard = self.session.lock().await;
+        if guard.initialized {
             return Ok(guard.session_id.clone());
         }
         let id = self.next_request_id();
@@ -217,13 +249,19 @@ impl McpClient {
                 },
             }),
         };
-        let (headers, response) = self.post_rpc(&init_req, None).await?;
-        let _init_result: Value = extract_rpc_result(response, id)?;
+        let (headers, response) = self
+            .post_rpc(&init_req, None)
+            .await
+            .map_err(|err| self.redact_error(err))?;
+        let _init_result: Value =
+            extract_rpc_result(response, id).map_err(|err| self.redact_error(err))?;
         let session_id = match headers.get(MCP_SESSION_ID_HEADER) {
             Some(raw) => {
-                let text = raw.to_str().map_err(|err| T3CodeError::InvalidHeader {
-                    name: MCP_SESSION_ID_HEADER,
-                    detail: err.to_string(),
+                let text = raw.to_str().map_err(|err| {
+                    self.redact_error(T3CodeError::InvalidHeader {
+                        name: MCP_SESSION_ID_HEADER,
+                        detail: err.to_string(),
+                    })
                 })?;
                 if text.is_empty() {
                     return Err(T3CodeError::InvalidHeader {
@@ -241,7 +279,8 @@ impl McpClient {
             method: "notifications/initialized",
         };
         self.post_notification(&notif, session_id.as_deref())
-            .await?;
+            .await
+            .map_err(|err| self.redact_error(err))?;
 
         guard.initialized = true;
         guard.session_id = session_id.clone();
@@ -312,7 +351,7 @@ impl McpClient {
         session_id: Option<&str>,
     ) -> Result<(HeaderMap, JsonRpcResponse), T3CodeError> {
         let headers = self.request_headers(session_id)?;
-        let resp = self
+        let mut resp = self
             .http
             .post(self.endpoint.clone())
             .headers(headers)
@@ -323,22 +362,23 @@ impl McpClient {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let text = resp.text().await.map_err(T3CodeError::Transport)?;
 
         if !status.is_success() {
+            let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
             // T3 Code may return HTTP 400 with a JSON-RPC error object (for example missing
             // `Mcp-Session-Id`). Surface the JSON-RPC error when present; otherwise HTTP status.
             if let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(&text)
                 && let Some(err) = rpc.error
             {
-                return Err(T3CodeError::JsonRpc {
+                return Err(self.redact_error(T3CodeError::JsonRpc {
                     code: err.code,
                     message: err.message,
-                });
+                }));
             }
+            let redacted = self.bearer_token.redact(&text);
             return Err(T3CodeError::HttpStatus {
                 status: status.as_u16(),
-                body: truncate_utf8(&text, MAX_ERROR_BODY_BYTES),
+                body: truncate_utf8(&redacted, MAX_ERROR_BODY_BYTES),
             });
         }
 
@@ -350,8 +390,9 @@ impl McpClient {
             .to_ascii_lowercase()
             .contains("text/event-stream")
         {
-            parse_sse_rpc_response(&text, body.id)?
+            read_sse_rpc_response_bounded(&mut resp, body.id, self.max_response_bytes).await?
         } else {
+            let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
             serde_json::from_str::<JsonRpcResponse>(&text).map_err(|err| T3CodeError::Protocol {
                 detail: format!("malformed JSON-RPC response: {err}"),
             })?
@@ -365,7 +406,7 @@ impl McpClient {
         session_id: Option<&str>,
     ) -> Result<(), T3CodeError> {
         let headers = self.request_headers(session_id)?;
-        let resp = self
+        let mut resp = self
             .http
             .post(self.endpoint.clone())
             .headers(headers)
@@ -375,10 +416,11 @@ impl McpClient {
             .map_err(T3CodeError::Transport)?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.map_err(T3CodeError::Transport)?;
+            let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
+            let redacted = self.bearer_token.redact(&text);
             return Err(T3CodeError::HttpStatus {
                 status: status.as_u16(),
-                body: truncate_utf8(&text, MAX_ERROR_BODY_BYTES),
+                body: truncate_utf8(&redacted, MAX_ERROR_BODY_BYTES),
             });
         }
         Ok(())
@@ -400,6 +442,40 @@ impl McpClient {
             headers.insert(MCP_SESSION_ID_HEADER, value);
         }
         Ok(headers)
+    }
+
+    fn redact_error(&self, err: T3CodeError) -> T3CodeError {
+        match err {
+            T3CodeError::HttpStatus { status, body } => T3CodeError::HttpStatus {
+                status,
+                body: self.bearer_token.redact(&body),
+            },
+            T3CodeError::InvalidHeader { name, detail } => T3CodeError::InvalidHeader {
+                name,
+                detail: self.bearer_token.redact(&detail),
+            },
+            T3CodeError::Protocol { detail } => T3CodeError::Protocol {
+                detail: self.bearer_token.redact(&detail),
+            },
+            T3CodeError::JsonRpc { code, message } => T3CodeError::JsonRpc {
+                code,
+                message: self.bearer_token.redact(&message),
+            },
+            T3CodeError::ToolError {
+                tool,
+                code,
+                message,
+            } => T3CodeError::ToolError {
+                tool,
+                code: code.map(|c| self.bearer_token.redact(&c)),
+                message: self.bearer_token.redact(&message),
+            },
+            T3CodeError::InvalidToolPayload { tool, detail } => T3CodeError::InvalidToolPayload {
+                tool,
+                detail: self.bearer_token.redact(&detail),
+            },
+            other => other,
+        }
     }
 
     fn next_request_id(&self) -> u64 {
@@ -498,6 +574,114 @@ struct StructuredToolError {
     message: Option<String>,
 }
 
+async fn read_body_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, T3CodeError> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(T3CodeError::ResponseTooLarge { max_bytes });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(T3CodeError::Transport)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(T3CodeError::ResponseTooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| T3CodeError::Protocol {
+        detail: "response body was not valid UTF-8".to_string(),
+    })
+}
+
+async fn read_sse_rpc_response_bounded(
+    resp: &mut reqwest::Response,
+    expected_id: u64,
+    max_bytes: usize,
+) -> Result<JsonRpcResponse, T3CodeError> {
+    let mut total_bytes = 0usize;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut candidate: Option<JsonRpcResponse> = None;
+
+    while let Some(chunk) = resp.chunk().await.map_err(T3CodeError::Transport)? {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > max_bytes {
+            return Err(T3CodeError::ResponseTooLarge { max_bytes });
+        }
+        pending.extend_from_slice(&chunk);
+
+        while let Some(newline_pos) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending.drain(..=newline_pos).collect();
+            let raw_line = std::str::from_utf8(&line_bytes).map_err(|_| T3CodeError::Protocol {
+                detail: "SSE stream contained invalid UTF-8".to_string(),
+            })?;
+            let line = raw_line
+                .strip_suffix('\n')
+                .unwrap_or(raw_line)
+                .strip_suffix('\r')
+                .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
+            if let Some(matched) =
+                process_sse_line(line, &mut data_lines, &mut candidate, expected_id)?
+            {
+                return Ok(matched);
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let raw_line = std::str::from_utf8(&pending).map_err(|_| T3CodeError::Protocol {
+            detail: "SSE stream contained invalid UTF-8".to_string(),
+        })?;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(matched) = process_sse_line(line, &mut data_lines, &mut candidate, expected_id)?
+        {
+            return Ok(matched);
+        }
+    }
+    if !data_lines.is_empty()
+        && let Some(matched) = process_sse_line("", &mut data_lines, &mut candidate, expected_id)?
+    {
+        return Ok(matched);
+    }
+
+    candidate.ok_or_else(|| T3CodeError::Protocol {
+        detail: "SSE stream contained no JSON-RPC response message".to_string(),
+    })
+}
+
+fn process_sse_line(
+    line: &str,
+    data_lines: &mut Vec<String>,
+    candidate: &mut Option<JsonRpcResponse>,
+    expected_id: u64,
+) -> Result<Option<JsonRpcResponse>, T3CodeError> {
+    if line.is_empty() {
+        if !data_lines.is_empty() {
+            let payload = data_lines.join("\n");
+            data_lines.clear();
+            let parsed: JsonRpcResponse =
+                serde_json::from_str(&payload).map_err(|err| T3CodeError::Protocol {
+                    detail: format!("malformed JSON-RPC event in SSE stream: {err}"),
+                })?;
+            if parsed.id.as_ref().and_then(Value::as_u64) == Some(expected_id)
+                || parsed.error.is_some()
+            {
+                return Ok(Some(parsed));
+            }
+            if candidate.is_none() {
+                *candidate = Some(parsed);
+            }
+        }
+        return Ok(None);
+    }
+    if let Some(rest) = line.strip_prefix("data:") {
+        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+    }
+    Ok(None)
+}
+
 fn extract_rpc_result(response: JsonRpcResponse, expected_id: u64) -> Result<Value, T3CodeError> {
     if let Some(version) = &response.jsonrpc
         && version != "2.0"
@@ -527,41 +711,6 @@ fn extract_rpc_result(response: JsonRpcResponse, expected_id: u64) -> Result<Val
     })
 }
 
-fn parse_sse_rpc_response(body: &str, expected_id: u64) -> Result<JsonRpcResponse, T3CodeError> {
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut candidate: Option<JsonRpcResponse> = None;
-
-    for raw_line in body.lines().chain(std::iter::once("")) {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            if !data_lines.is_empty() {
-                let payload = data_lines.join("\n");
-                data_lines.clear();
-                let parsed: JsonRpcResponse =
-                    serde_json::from_str(&payload).map_err(|err| T3CodeError::Protocol {
-                        detail: format!("malformed JSON-RPC event in SSE stream: {err}"),
-                    })?;
-                if parsed.id.as_ref().and_then(Value::as_u64) == Some(expected_id)
-                    || parsed.error.is_some()
-                {
-                    return Ok(parsed);
-                }
-                if candidate.is_none() {
-                    candidate = Some(parsed);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        }
-    }
-
-    candidate.ok_or_else(|| T3CodeError::Protocol {
-        detail: "SSE stream contained no JSON-RPC response message".to_string(),
-    })
-}
-
 fn first_text_content(content: &[ToolContentItem]) -> Option<&str> {
     content
         .iter()
@@ -584,10 +733,7 @@ fn is_session_expired_error(err: &T3CodeError) -> bool {
         T3CodeError::JsonRpc {
             code: -32600,
             message,
-        } => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("session")
-        }
+        } => message.to_ascii_lowercase().contains("session"),
         _ => false,
     }
 }

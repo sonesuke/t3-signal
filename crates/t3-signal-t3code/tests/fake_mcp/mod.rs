@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use t3_signal_t3code::{InteractionMode, RuntimeMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// Thread metadata served by `t3_thread_read`.
@@ -53,11 +54,23 @@ impl FakeThread {
     }
 }
 
-/// Scripted server reply for one `t3_thread_send` or custom RPC call.
+/// Scripted server reply for `notifications/initialized`.
+#[derive(Debug, Clone)]
+pub enum InitializedBehavior {
+    Accept,
+    HttpError { status: u16, body: String },
+    OversizedChunkedError { status: u16, total_bytes: usize },
+}
+
+/// Scripted server reply for one `t3_thread_send` call.
 #[derive(Debug, Clone)]
 pub enum SendBehavior {
     AcceptJson,
     AcceptSse,
+    /// Sends a valid chunked SSE acknowledgement and holds the TCP connection open until server drop.
+    AcceptSseKeepOpen,
+    /// Sends a valid acknowledgement claiming a different `threadId`.
+    AcceptWithThreadId(String),
     ToolError {
         code: Option<String>,
         message: String,
@@ -70,10 +83,18 @@ pub enum SendBehavior {
         status: u16,
         body: String,
     },
+    /// Fails with HTTP 503 and replaces the thread record for subsequent `t3_thread_read` calls.
+    Fail503AndMutateThread(FakeThread),
     RawResponse {
         status: u16,
         content_type: String,
         body: String,
+    },
+    /// Streams a chunked body without `Content-Length` exceeding `total_bytes`.
+    OversizedChunked {
+        status: u16,
+        content_type: String,
+        total_bytes: usize,
     },
     MismatchedId,
     EmptyContent,
@@ -97,20 +118,33 @@ pub struct RecordedRequest {
 #[derive(Debug)]
 struct ServerState {
     expected_token: String,
+    unauthorized_body: String,
     session_counter: u64,
     active_session: Option<String>,
     require_session: bool,
     caller_modes: (RuntimeMode, InteractionMode),
     threads: HashMap<String, FakeThread>,
+    initialized_behavior: InitializedBehavior,
     send_script: VecDeque<SendBehavior>,
     default_send: SendBehavior,
     records: Vec<RecordedRequest>,
+}
+
+enum DispatchAction {
+    SingleResponse(Vec<u8>),
+    StreamChunked {
+        status: u16,
+        content_type: String,
+        chunks: Vec<Vec<u8>>,
+        keep_open: bool,
+    },
 }
 
 /// Running local fake MCP server.
 pub struct FakeMcpServer {
     addr: SocketAddr,
     state: Arc<Mutex<ServerState>>,
+    shutdown: Arc<Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -122,30 +156,36 @@ impl FakeMcpServer {
         let addr = listener.local_addr().expect("local addr");
         let state = Arc::new(Mutex::new(ServerState {
             expected_token: expected_token.into(),
+            unauthorized_body: r#"{"error":"unauthorized"}"#.to_string(),
             session_counter: 0,
             active_session: None,
             require_session: true,
             caller_modes: (RuntimeMode::Auto, InteractionMode::Default),
             threads: HashMap::new(),
+            initialized_behavior: InitializedBehavior::Accept,
             send_script: VecDeque::new(),
             default_send: SendBehavior::AcceptJson,
             records: Vec::new(),
         }));
+        let shutdown = Arc::new(Notify::new());
         let accept_state = Arc::clone(&state);
+        let accept_shutdown = Arc::clone(&shutdown);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let conn_state = Arc::clone(&accept_state);
+                let conn_shutdown = Arc::clone(&accept_shutdown);
                 tokio::spawn(async move {
-                    handle_connection(stream, conn_state).await;
+                    handle_connection(stream, conn_state, conn_shutdown).await;
                 });
             }
         });
         Self {
             addr,
             state,
+            shutdown,
             handle,
         }
     }
@@ -158,12 +198,30 @@ impl FakeMcpServer {
         self.state.lock().unwrap().caller_modes = (runtime_mode, interaction_mode);
     }
 
+    pub fn set_unauthorized_body(&self, body: impl Into<String>) {
+        self.state.lock().unwrap().unauthorized_body = body.into();
+    }
+
+    pub fn set_initialized_behavior(&self, behavior: InitializedBehavior) {
+        self.state.lock().unwrap().initialized_behavior = behavior;
+    }
+
     pub fn add_thread(&self, thread: FakeThread) {
         self.state
             .lock()
             .unwrap()
             .threads
             .insert(thread.thread_id.clone(), thread);
+    }
+
+    /// Registers a `t3_thread_read` entry under `lookup_key` whose returned `thread.threadId`
+    /// may intentionally differ from `lookup_key` (for testing mismatch rejection).
+    pub fn add_thread_under_key(&self, lookup_key: impl Into<String>, thread: FakeThread) {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .insert(lookup_key.into(), thread);
     }
 
     pub fn set_default_send(&self, behavior: SendBehavior) {
@@ -192,18 +250,59 @@ impl FakeMcpServer {
 
 impl Drop for FakeMcpServer {
     fn drop(&mut self) {
+        self.shutdown.notify_waiters();
         self.handle.abort();
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<Mutex<ServerState>>,
+    shutdown: Arc<Notify>,
+) {
     let Some(req) = read_http_request(&mut stream).await else {
         return;
     };
     let received_at = Instant::now();
-    let response = dispatch_request(&state, req, received_at);
-    let _ = stream.write_all(&response).await;
-    let _ = stream.shutdown().await;
+    match dispatch_request(&state, req, received_at) {
+        DispatchAction::SingleResponse(response) => {
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+        DispatchAction::StreamChunked {
+            status,
+            content_type,
+            chunks,
+            keep_open,
+        } => {
+            let header = format!(
+                "HTTP/1.1 {status} {}\r\n\
+                 Content-Type: {content_type}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n",
+                reason_phrase(status)
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in chunks {
+                let frame = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(frame.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = stream.flush().await;
+            if keep_open {
+                shutdown.notified().await;
+            } else {
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+            let _ = stream.shutdown().await;
+        }
+    }
 }
 
 struct RawHttpRequest {
@@ -270,7 +369,7 @@ fn dispatch_request(
     state: &Arc<Mutex<ServerState>>,
     req: RawHttpRequest,
     received_at: Instant,
-) -> Vec<u8> {
+) -> DispatchAction {
     let authorization = req.headers.get("authorization").cloned();
     let session_id = req.headers.get("mcp-session-id").cloned();
     let body_json: Option<Value> = serde_json::from_slice(&req.body).ok();
@@ -306,10 +405,11 @@ fn dispatch_request(
 
     let expected_auth = format!("Bearer {}", guard.expected_token);
     if authorization.as_deref() != Some(expected_auth.as_str()) {
-        return http_response(401, "application/json", None, r#"{"error":"unauthorized"}"#);
+        let body = guard.unauthorized_body.clone();
+        return DispatchAction::SingleResponse(http_response(401, "application/json", None, &body));
     }
     if req.path != "/mcp" {
-        return http_response(404, "text/plain", None, "not found");
+        return DispatchAction::SingleResponse(http_response(404, "text/plain", None, "not found"));
     }
 
     match rpc_method.as_deref() {
@@ -327,13 +427,39 @@ fn dispatch_request(
                 }
             })
             .to_string();
-            http_response(200, "application/json", Some(&sid), &body)
+            DispatchAction::SingleResponse(http_response(
+                200,
+                "application/json",
+                Some(&sid),
+                &body,
+            ))
         }
         Some("notifications/initialized") => {
             if guard.require_session && session_id != guard.active_session {
-                return http_response(400, "application/json", None, r#"{"error":"bad session"}"#);
+                return DispatchAction::SingleResponse(http_response(
+                    400,
+                    "application/json",
+                    None,
+                    r#"{"error":"bad session"}"#,
+                ));
             }
-            http_response(202, "application/json", None, "")
+            match guard.initialized_behavior.clone() {
+                InitializedBehavior::Accept => {
+                    DispatchAction::SingleResponse(http_response(202, "application/json", None, ""))
+                }
+                InitializedBehavior::HttpError { status, body } => {
+                    DispatchAction::SingleResponse(http_response(status, "text/plain", None, &body))
+                }
+                InitializedBehavior::OversizedChunkedError {
+                    status,
+                    total_bytes,
+                } => DispatchAction::StreamChunked {
+                    status,
+                    content_type: "text/plain".to_string(),
+                    chunks: chunked_fill(b'E', total_bytes),
+                    keep_open: false,
+                },
+            }
         }
         Some("tools/call") => {
             if guard.require_session && session_id != guard.active_session {
@@ -346,7 +472,12 @@ fn dispatch_request(
                     }
                 })
                 .to_string();
-                return http_response(400, "application/json", None, &body);
+                return DispatchAction::SingleResponse(http_response(
+                    400,
+                    "application/json",
+                    None,
+                    &body,
+                ));
             }
             let id = rpc_id.unwrap_or(json!(0));
             match tool_name.as_deref() {
@@ -357,7 +488,7 @@ fn dispatch_request(
                         "interactionMode": im.as_str(),
                     })
                     .to_string();
-                    tool_ok_json(id, &text)
+                    DispatchAction::SingleResponse(tool_ok_json(id, &text))
                 }
                 Some("t3_thread_read") => {
                     let tid = tool_arguments
@@ -381,7 +512,7 @@ fn dispatch_request(
                                 "hasMore": false
                             })
                             .to_string();
-                            tool_ok_json(id, &text)
+                            DispatchAction::SingleResponse(tool_ok_json(id, &text))
                         }
                         None => {
                             let text = json!({
@@ -390,7 +521,7 @@ fn dispatch_request(
                                 "message": format!("Thread {tid} not found")
                             })
                             .to_string();
-                            tool_err_json(id, &text)
+                            DispatchAction::SingleResponse(tool_err_json(id, &text))
                         }
                     }
                 }
@@ -404,17 +535,22 @@ fn dispatch_request(
                         .and_then(|a| a.get("threadId"))
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let ack_text = json!({
-                        "threadId": tid,
-                        "messageId": "msg-1",
-                        "runId": "run-1",
-                        "taskId": null,
-                        "status": "queued",
-                        "delivery": "queued"
-                    })
-                    .to_string();
+                    let make_ack = |ack_tid: &str| {
+                        json!({
+                            "threadId": ack_tid,
+                            "messageId": "msg-1",
+                            "runId": "run-1",
+                            "taskId": null,
+                            "status": "queued",
+                            "delivery": "queued"
+                        })
+                        .to_string()
+                    };
+                    let ack_text = make_ack(tid);
                     match behavior {
-                        SendBehavior::AcceptJson => tool_ok_json(id, &ack_text),
+                        SendBehavior::AcceptJson => {
+                            DispatchAction::SingleResponse(tool_ok_json(id, &ack_text))
+                        }
                         SendBehavior::AcceptSse => {
                             let rpc = json!({
                                 "jsonrpc": "2.0",
@@ -425,7 +561,32 @@ fn dispatch_request(
                             })
                             .to_string();
                             let sse = format!("event: message\ndata: {rpc}\n\n");
-                            http_response(200, "text/event-stream", None, &sse)
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "text/event-stream",
+                                None,
+                                &sse,
+                            ))
+                        }
+                        SendBehavior::AcceptSseKeepOpen => {
+                            let rpc = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let sse = format!("event: message\ndata: {rpc}\n\n");
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![sse.into_bytes()],
+                                keep_open: true,
+                            }
+                        }
+                        SendBehavior::AcceptWithThreadId(other_tid) => {
+                            DispatchAction::SingleResponse(tool_ok_json(id, &make_ack(&other_tid)))
                         }
                         SendBehavior::ToolError { code, message } => {
                             let text = json!({
@@ -433,7 +594,7 @@ fn dispatch_request(
                                 "message": message,
                             })
                             .to_string();
-                            tool_err_json(id, &text)
+                            DispatchAction::SingleResponse(tool_err_json(id, &text))
                         }
                         SendBehavior::JsonRpcError { code, message } => {
                             let body = json!({
@@ -442,16 +603,45 @@ fn dispatch_request(
                                 "error": { "code": code, "message": message }
                             })
                             .to_string();
-                            http_response(200, "application/json", None, &body)
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "application/json",
+                                None,
+                                &body,
+                            ))
                         }
-                        SendBehavior::HttpError { status, body } => {
-                            http_response(status, "text/plain", None, &body)
+                        SendBehavior::HttpError { status, body } => DispatchAction::SingleResponse(
+                            http_response(status, "text/plain", None, &body),
+                        ),
+                        SendBehavior::Fail503AndMutateThread(updated) => {
+                            guard.threads.insert(updated.thread_id.clone(), updated);
+                            DispatchAction::SingleResponse(http_response(
+                                503,
+                                "text/plain",
+                                None,
+                                "temporarily unavailable",
+                            ))
                         }
                         SendBehavior::RawResponse {
                             status,
                             content_type,
                             body,
-                        } => http_response(status, &content_type, None, &body),
+                        } => DispatchAction::SingleResponse(http_response(
+                            status,
+                            &content_type,
+                            None,
+                            &body,
+                        )),
+                        SendBehavior::OversizedChunked {
+                            status,
+                            content_type,
+                            total_bytes,
+                        } => DispatchAction::StreamChunked {
+                            status,
+                            content_type,
+                            chunks: chunked_fill(b'A', total_bytes),
+                            keep_open: false,
+                        },
                         SendBehavior::MismatchedId => {
                             let body = json!({
                                 "jsonrpc": "2.0",
@@ -461,7 +651,12 @@ fn dispatch_request(
                                 }
                             })
                             .to_string();
-                            http_response(200, "application/json", None, &body)
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "application/json",
+                                None,
+                                &body,
+                            ))
                         }
                         SendBehavior::EmptyContent => {
                             let body = json!({
@@ -470,12 +665,24 @@ fn dispatch_request(
                                 "result": { "content": [] }
                             })
                             .to_string();
-                            http_response(200, "application/json", None, &body)
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "application/json",
+                                None,
+                                &body,
+                            ))
                         }
-                        SendBehavior::MalformedToolJson => tool_ok_json(id, "{not json"),
+                        SendBehavior::MalformedToolJson => {
+                            DispatchAction::SingleResponse(tool_ok_json(id, "{not json"))
+                        }
                         SendBehavior::ExpireSessionOnce => {
                             guard.active_session = Some("expired-replaced".to_string());
-                            http_response(404, "text/plain", None, "session expired")
+                            DispatchAction::SingleResponse(http_response(
+                                404,
+                                "text/plain",
+                                None,
+                                "session expired",
+                            ))
                         }
                     }
                 }
@@ -486,7 +693,12 @@ fn dispatch_request(
                         "error": { "code": -32601, "message": format!("unknown tool {other:?}") }
                     })
                     .to_string();
-                    http_response(200, "application/json", None, &body)
+                    DispatchAction::SingleResponse(http_response(
+                        200,
+                        "application/json",
+                        None,
+                        &body,
+                    ))
                 }
             }
         }
@@ -497,9 +709,21 @@ fn dispatch_request(
                 "error": { "code": -32601, "message": format!("unknown method {other:?}") }
             })
             .to_string();
-            http_response(200, "application/json", None, &body)
+            DispatchAction::SingleResponse(http_response(200, "application/json", None, &body))
         }
     }
+}
+
+fn chunked_fill(byte: u8, total_bytes: usize) -> Vec<Vec<u8>> {
+    const CHUNK_SIZE: usize = 4096;
+    let mut chunks = Vec::new();
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let size = remaining.min(CHUNK_SIZE);
+        chunks.push(vec![byte; size]);
+        remaining -= size;
+    }
+    chunks
 }
 
 fn tool_ok_json(id: Value, text: &str) -> Vec<u8> {
@@ -527,8 +751,8 @@ fn tool_err_json(id: Value, text: &str) -> Vec<u8> {
     http_response(200, "application/json", None, &body)
 }
 
-fn http_response(status: u16, content_type: &str, session_id: Option<&str>, body: &str) -> Vec<u8> {
-    let reason = match status {
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
@@ -537,12 +761,16 @@ fn http_response(status: u16, content_type: &str, session_id: Option<&str>, body
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
-    };
+    }
+}
+
+fn http_response(status: u16, content_type: &str, session_id: Option<&str>, body: &str) -> Vec<u8> {
     let mut header = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
+        "HTTP/1.1 {status} {}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n",
+        reason_phrase(status),
         body.len()
     );
     if let Some(sid) = session_id {

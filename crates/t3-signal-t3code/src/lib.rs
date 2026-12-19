@@ -6,9 +6,9 @@
 //!
 //! - Every notification is posted as one `t3_thread_send` MCP tool call with `threadId` and the
 //!   six-line `message` produced by `t3-signal-core` (`REQ-T3-01`, `REQ-T3-02`, `REQ-T3-06`).
-//! - Before posting, the adapter inspects the thread via `t3_thread_read` to enforce `REQ-T3-05`:
-//!   a `readOnly` thread is routed through its `parentThreadId`, and a thread whose modes are not
-//!   within the daemon's modes is not messaged.
+//! - Before posting (and before every retry after backoff), the adapter inspects the thread via
+//!   `t3_thread_read` to enforce `REQ-T3-05`: a `readOnly` thread is routed through its
+//!   `parentThreadId`, and a thread whose modes are not within the daemon's modes is not messaged.
 //! - Rejected deliveries are retried up to [`t3_signal_core::RETRY_COUNT`] (3) times using
 //!   [`t3_signal_core::retry_waits`], carrying the same `clientRequestId` across retries
 //!   (`REQ-T3-04`). When delivery still fails after the last retry (or is refused by `REQ-T3-05`),
@@ -30,8 +30,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 pub use config::{
-    BearerToken, DEFAULT_INITIAL_RETRY_WAIT, DEFAULT_REQUEST_TIMEOUT, ENV_T3_MCP_BEARER_TOKEN,
-    ENV_T3_MCP_ENVIRONMENT_ID, ENV_T3_MCP_URL, SendMode, T3CodeConfig,
+    BearerToken, DEFAULT_INITIAL_RETRY_WAIT, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT,
+    ENV_T3_MCP_BEARER_TOKEN, ENV_T3_MCP_ENVIRONMENT_ID, ENV_T3_MCP_URL, SendMode, T3CodeConfig,
 };
 pub use error::{ConfigError, T3CodeError};
 pub use mcp::SendAck;
@@ -160,8 +160,10 @@ impl T3CodeAdapter {
     /// (`REQ-T3-01`–`REQ-T3-06`, `REQ-WATCH-05`).
     ///
     /// Generates a fresh `clientRequestId` and reuses it across all retries of this delivery.
-    /// If delivery still fails after 3 retries (or is refused by `REQ-T3-05` / `REQ-T3-06`),
-    /// writes one `delivery failure line` to `stderr` and returns the error.
+    /// Eligibility (`REQ-T3-05`) is revalidated before each retry without posting to a different
+    /// destination than an earlier attempt. If delivery still fails after 3 retries (or is refused
+    /// by `REQ-T3-05` / `REQ-T3-06`), writes one `delivery failure line` to `stderr` and returns
+    /// the error.
     ///
     /// # Errors
     ///
@@ -197,29 +199,36 @@ impl T3CodeAdapter {
         }
 
         let waits = retry_waits(self.config.initial_retry_wait);
-        let mut resolved_target: Option<ThreadId> = None;
+        let mut dispatched_target: Option<ThreadId> = None;
 
         // Attempt 0 is the initial call; attempts 1..=RETRY_COUNT are the retries after each wait.
         let mut attempt = 0usize;
         loop {
-            let target = match &resolved_target {
-                Some(existing) => existing.clone(),
-                None => match self.resolve_target_thread(&delivery.thread).await {
-                    Ok(resolved) => {
-                        resolved_target = Some(resolved.clone());
-                        resolved
-                    }
-                    Err(err) => {
-                        if let Some(&wait) = waits.get(attempt).filter(|_| err.is_retryable()) {
-                            tokio::time::sleep(wait).await;
-                            attempt = attempt.saturating_add(1);
-                            continue;
-                        }
+            let target = match self.resolve_target_thread(&delivery.thread).await {
+                Ok(resolved) => {
+                    if let Some(previous) = &dispatched_target
+                        && previous != &resolved
+                    {
+                        let err = T3CodeError::TargetChangedOnRetry {
+                            requested: delivery.thread.clone(),
+                            previous: previous.clone(),
+                            current: resolved,
+                        };
                         return Err(record_failure(delivery, stderr, err));
                     }
-                },
+                    resolved
+                }
+                Err(err) => {
+                    if let Some(&wait) = waits.get(attempt).filter(|_| err.is_retryable()) {
+                        tokio::time::sleep(wait).await;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(record_failure(delivery, stderr, err));
+                }
             };
 
+            dispatched_target = Some(target.clone());
             match self
                 .client
                 .send_thread(

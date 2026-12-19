@@ -60,7 +60,7 @@ pub enum T3CodeError {
     HttpStatus {
         /// HTTP status code returned by the MCP server.
         status: u16,
-        /// Short bounded excerpt of the response body, if available.
+        /// Short bounded excerpt of the response body, with credentials redacted.
         body: String,
     },
     /// The MCP server returned an invalid or unexpected HTTP header value.
@@ -69,6 +69,11 @@ pub enum T3CodeError {
         name: &'static str,
         /// Description of what was invalid.
         detail: String,
+    },
+    /// The MCP server response exceeded the maximum allowed byte size.
+    ResponseTooLarge {
+        /// Maximum permitted response size in bytes.
+        max_bytes: usize,
     },
     /// The MCP server returned a response body that was not valid JSON-RPC / MCP framing.
     Protocol {
@@ -79,23 +84,23 @@ pub enum T3CodeError {
     JsonRpc {
         /// JSON-RPC error code.
         code: i64,
-        /// JSON-RPC error message.
+        /// JSON-RPC error message, with credentials redacted.
         message: String,
     },
     /// An MCP tool invocation returned `isError: true`.
     ToolError {
         /// Name of the MCP tool that reported an error.
         tool: &'static str,
-        /// Optional structured error code returned by the tool.
+        /// Optional structured error code returned by the tool, with credentials redacted.
         code: Option<String>,
-        /// Error text reported by the tool.
+        /// Error text reported by the tool, with credentials redacted.
         message: String,
     },
-    /// An MCP tool returned a payload that did not match the expected JSON structure.
+    /// An MCP tool returned a payload that did not match the expected JSON structure or identity.
     InvalidToolPayload {
-        /// Name of the MCP tool whose payload failed to parse.
+        /// Name of the MCP tool whose payload failed to parse or validate.
         tool: &'static str,
-        /// Description of the parse or schema failure.
+        /// Description of the parse or validation failure.
         detail: String,
     },
     /// The target thread's modes are not within the daemon's modes (`REQ-T3-05`).
@@ -124,6 +129,17 @@ pub enum T3CodeError {
         /// Maximum number of parent hops allowed.
         max_hops: usize,
     },
+    /// Revalidating eligibility before a retry resolved to a different destination thread than the
+    /// one already messaged on an earlier attempt (for example, a thread became `readOnly`), so
+    /// the adapter refused to post to a different destination under the same retry key.
+    TargetChangedOnRetry {
+        /// The subscription's originally requested thread.
+        requested: ThreadId,
+        /// The thread messaged on the previous attempt.
+        previous: ThreadId,
+        /// The thread resolved when revalidating before retry.
+        current: ThreadId,
+    },
     /// The notification message exceeded `REQ-T3-06`'s 120,000-character bound.
     MessageTooLong {
         /// Observed length in UTF-16 code units.
@@ -144,14 +160,15 @@ pub enum T3CodeError {
 impl T3CodeError {
     /// Whether this failure is eligible for delivery retry (`REQ-WATCH-05`, `REQ-T3-04`).
     ///
-    /// Local policy refusals (`REQ-T3-05` mode/parent violations, `REQ-T3-06` length violation)
-    /// are never retried and never result in a `t3_thread_send` call.
+    /// Local policy refusals (`REQ-T3-05` mode/parent/destination violations, `REQ-T3-06` length
+    /// violation) are never retried and never result in an additional `t3_thread_send` call.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Transport(_)
             | Self::HttpStatus { .. }
             | Self::InvalidHeader { .. }
+            | Self::ResponseTooLarge { .. }
             | Self::Protocol { .. }
             | Self::JsonRpc { .. }
             | Self::ToolError { .. }
@@ -160,6 +177,7 @@ impl T3CodeError {
             | Self::ReadOnlyWithoutParent { .. }
             | Self::ParentCycle { .. }
             | Self::ParentDepthExceeded { .. }
+            | Self::TargetChangedOnRetry { .. }
             | Self::MessageTooLong { .. }
             | Self::FailureRecordWrite { .. } => false,
         }
@@ -179,6 +197,12 @@ impl fmt::Display for T3CodeError {
             }
             Self::InvalidHeader { name, detail } => {
                 write!(f, "invalid HTTP header {name}: {detail}")
+            }
+            Self::ResponseTooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "T3 Code MCP server response exceeded maximum size of {max_bytes} bytes"
+                )
             }
             Self::Protocol { detail } => write!(f, "T3 Code MCP protocol error: {detail}"),
             Self::JsonRpc { code, message } => {
@@ -218,6 +242,14 @@ impl fmt::Display for T3CodeError {
                 f,
                 "parent chain for readOnly thread {thread} exceeded {max_hops} hops"
             ),
+            Self::TargetChangedOnRetry {
+                requested,
+                previous,
+                current,
+            } => write!(
+                f,
+                "retry target for thread {requested} changed from {previous} to {current}"
+            ),
             Self::MessageTooLong { length, max } => {
                 write!(
                     f,
@@ -242,6 +274,7 @@ impl std::error::Error for T3CodeError {
             Self::FailureRecordWrite { io_error, .. } => Some(io_error),
             Self::HttpStatus { .. }
             | Self::InvalidHeader { .. }
+            | Self::ResponseTooLarge { .. }
             | Self::Protocol { .. }
             | Self::JsonRpc { .. }
             | Self::ToolError { .. }
@@ -250,6 +283,7 @@ impl std::error::Error for T3CodeError {
             | Self::ReadOnlyWithoutParent { .. }
             | Self::ParentCycle { .. }
             | Self::ParentDepthExceeded { .. }
+            | Self::TargetChangedOnRetry { .. }
             | Self::MessageTooLong { .. } => None,
         }
     }
