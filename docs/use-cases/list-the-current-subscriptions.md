@@ -18,10 +18,11 @@ tags:
 - Purpose: to decide which sources it wants to be told about and which it no longer wants to be told about.
 - Starting state:
   - `daemon` is `reachable`.
-  - `subscriptions` is `one or more`.
+  - `subscriptions` is `subscribed, thread has others, target has no others`.
   - The `T3 Code thread` runs in T3 Code, so an `omitted` `thread` resolves to its own thread id.
+  - The key is the `T3 Code thread`'s own thread id, `github`, and a non-empty target.
 - Steps:
   1. The `T3 Code thread` runs `list` with `thread` = `omitted` and `--format` = `text`.
 - Expected end state:
-  - `subscriptions` is `one or more`.
+  - `subscriptions` is `subscribed, thread has others, target has no others`.
   - `daemon` is `reachable`.
