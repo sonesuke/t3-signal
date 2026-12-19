@@ -35,11 +35,13 @@ t3-signal unsubscribe github owner/repo "$T3CODE_THREAD_ID"
 | T3 Code | `T3_MCP_ENVIRONMENT_ID` | Optional linked environment ID. |
 | GitHub | `T3_SIGNAL_GITHUB_TOKEN` | Fine-grained personal access token with repository metadata read access. |
 | Microsoft Teams | `T3_SIGNAL_TEAMS_TENANT_ID`, `T3_SIGNAL_TEAMS_CLIENT_ID`, `T3_SIGNAL_TEAMS_CLIENT_SECRET` | Entra application credentials with the Graph application permission `ChannelMessage.Read.All`. |
-| AWS SNS | `T3_SIGNAL_SNS_LISTEN_ADDR` | HTTP listen address such as `127.0.0.1:8080`. Arrange public HTTPS forwarding and the SNS subscription separately. No AWS API credentials are used. |
+| AWS SNS | `T3_SIGNAL_SQS_QUEUE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (or `AWS_DEFAULT_REGION`), optional `AWS_SESSION_TOKEN` | Outside `t3-signal`, subscribe one standard SQS queue to the topics with raw delivery off. The daemon long polls the queue over HTTPS and needs no public endpoint. |
 
-GitHub and Teams use the first successful poll as a baseline. GitHub polls at most once per minute per repository and honors longer server waits. Teams polls each channel daily. Removing the last subscription stops future polling rounds for that target. If you subscribe again, the first successful poll establishes a new baseline, so changes from the gap are skipped. Register the topic ARN locally before SNS sends its confirmation.
+Allow the appropriate SNS service principal to send to the queue with `sqs:SendMessage` restricted by `aws:SourceArn` for each topic. Grant the daemon `sqs:ReceiveMessage` and `sqs:DeleteMessage`. Use a dedicated queue because the daemon deletes rejected messages, including those for topics with no local subscription. Register the topic ARN locally before SNS sends a confirmation.
 
-The daemon reads configuration at startup. Missing source credentials or an unset SNS address silently disable that source. Its subscriptions still appear in `list`. The daemon writes only failed deliveries to standard error. Subscriptions and change history live in memory. After stopping the daemon, remove its socket file before restarting if the file remains.
+GitHub and Teams use the first successful poll as a baseline. GitHub polls at most once per minute per repository and honors longer server waits. Teams polls each channel daily. Removing the last subscription stops future polling rounds for that target. If you subscribe again, the first successful poll establishes a new baseline, so changes from the gap are skipped.
+
+The daemon reads configuration at startup. Missing source credentials or an unset SQS queue URL silently disable that source. Its subscriptions still appear in `list`. The daemon writes only failed deliveries to standard error. Subscriptions and change history live in memory. After stopping the daemon, remove its socket file before restarting if the file remains.
 
 ## Development
 

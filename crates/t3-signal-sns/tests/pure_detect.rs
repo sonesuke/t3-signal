@@ -2,28 +2,22 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::env::VarError;
-use std::ffi::OsString;
-use std::time::Duration;
-
 use common::{
     CERT_URL, NOW_ISO, NOW_SECS, SUBSCRIBE_URL, TOPIC_A, UNSUBSCRIBED_TOPIC, expired_identity,
     make_notification, make_subscription_confirmation, make_unsubscribe_confirmation,
     message_to_json, now_timestamp, primary_identity, secondary_identity, sign_message,
     topic_target, wrong_subject_identity,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use t3_signal_core::{
     MAX_MESSAGE_LEN, Source, SourceState, Subscription, Subscriptions, ThreadId, UtcTimestamp,
 };
 use t3_signal_sns::{
-    CONFIRMATION_TOKEN_TTL_SECS, ConfigError, DELIVERY_RESPONSE_DEADLINE, LISTEN_ADDR_ENV,
-    MAX_NOTIFICATION_PAYLOAD_BYTES, MessageAttribute, NotificationOutcome, SignatureVersion,
-    SnsConfig, SnsError, SnsHeaders, SnsMessage, SnsState, build_string_to_sign,
-    check_confirmation_freshness, check_headers, check_topic_subscribed, is_amazon_sns_host,
-    listen_addr_from_env_with, notification_payload_bytes, notification_summary,
-    notification_to_change, parse_listen_addr, parse_sns_timestamp, subscribed_sns_topics,
-    validate_signing_cert_url, validate_subscribe_url, verify_signature_with_pem,
+    CONFIRMATION_TOKEN_TTL_SECS, NotificationOutcome, SignatureVersion, SnsError, SnsMessage,
+    SnsState, build_string_to_sign, check_confirmation_freshness, check_topic_subscribed,
+    is_amazon_sns_host, notification_summary, notification_to_change, parse_sns_timestamp,
+    subscribed_sns_topics, validate_signing_cert_url, validate_subscribe_url,
+    verify_signature_with_pem,
 };
 
 #[test]
@@ -369,26 +363,16 @@ fn req_sns_07_confirmation_token_freshness_two_day_window() {
 }
 
 #[test]
-fn req_sns_09_notification_256_kib_payload_size_and_change_construction() {
-    let mut attrs = BTreeMap::new();
-    let attr_name = "origin".to_string();
-    let attr = MessageAttribute {
-        data_type: "String".to_string(),
-        value: "monitoring-pipeline".to_string(),
-    };
-    let attr_bytes = attr_name.len() + attr.data_type.len() + attr.value.len();
-    attrs.insert(attr_name, attr);
-
-    let msg_body = "x".repeat(MAX_NOTIFICATION_PAYLOAD_BYTES - attr_bytes);
-    let SnsMessage::Notification(notif) =
-        make_notification(TOPIC_A, "msg-256k", None, &msg_body, attrs)
-    else {
+fn notification_change_construction_and_rendering() {
+    let SnsMessage::Notification(notif) = make_notification(
+        TOPIC_A,
+        "large",
+        None,
+        &"x".repeat(1_000_000),
+        BTreeMap::new(),
+    ) else {
         unreachable!();
     };
-    assert_eq!(
-        notification_payload_bytes(&notif),
-        MAX_NOTIFICATION_PAYLOAD_BYTES
-    );
 
     let change = notification_to_change(&notif, topic_target(TOPIC_A), now_timestamp());
     assert_eq!(change.source, Source::AwsSns);
@@ -397,7 +381,7 @@ fn req_sns_09_notification_256_kib_payload_size_and_change_construction() {
     assert_eq!(change.noticed_at, now_timestamp());
     assert!(!change.summary.contains('\n'));
 
-    // Pure core rendering keeps the 256 KiB notification within REQ-T3-06.
+    // Pure core rendering keeps a large notification within REQ-T3-06.
     let rendered = change.notification().render();
     let utf16_len: usize = rendered.chars().map(char::len_utf16).sum();
     assert!(utf16_len <= MAX_MESSAGE_LEN);
@@ -432,92 +416,6 @@ fn req_sns_09_notification_256_kib_payload_size_and_change_construction() {
         unreachable!();
     };
     assert_eq!(notification_summary(&fallback), "notification id-3");
-}
-
-#[test]
-fn pure_header_consistency_and_config_validation() {
-    let msg = make_notification(TOPIC_A, "hdr-1", None, "hello", BTreeMap::new());
-    let matching = SnsHeaders {
-        message_type: Some("Notification"),
-        message_id: Some("hdr-1"),
-        topic_arn: Some(TOPIC_A),
-        subscription_arn: Some("arn:aws:sns:us-east-1:123456789012:t3-signal-alerts:sub-1"),
-    };
-    assert!(check_headers(&matching, &msg).is_ok());
-
-    let mismatch = SnsHeaders {
-        message_type: Some("SubscriptionConfirmation"),
-        ..matching
-    };
-    assert!(matches!(
-        check_headers(&mismatch, &msg),
-        Err(SnsError::HeaderMismatch {
-            header: "x-amz-sns-message-type",
-            ..
-        })
-    ));
-
-    assert_eq!(
-        parse_listen_addr("127.0.0.1:8080")
-            .expect("valid socket addr")
-            .port(),
-        8080
-    );
-    assert!(matches!(
-        parse_listen_addr("not-an-addr"),
-        Err(ConfigError::InvalidListenAddr { .. })
-    ));
-
-    assert_eq!(
-        listen_addr_from_env_with(|var| {
-            assert_eq!(var, LISTEN_ADDR_ENV);
-            Ok("127.0.0.1:9090".to_string())
-        })
-        .expect("valid env addr")
-        .port(),
-        9090
-    );
-    assert!(matches!(
-        listen_addr_from_env_with(|_| Err(VarError::NotPresent)),
-        Err(ConfigError::MissingListenAddr {
-            var: LISTEN_ADDR_ENV
-        })
-    ));
-    assert!(matches!(
-        listen_addr_from_env_with(|_| Ok("   ".to_string())),
-        Err(ConfigError::MissingListenAddr {
-            var: LISTEN_ADDR_ENV
-        })
-    ));
-    assert!(matches!(
-        listen_addr_from_env_with(|_| Err(VarError::NotUnicode(OsString::new()))),
-        Err(ConfigError::NonUnicodeListenAddr {
-            var: LISTEN_ADDR_ENV
-        })
-    ));
-    assert!(matches!(
-        listen_addr_from_env_with(|_| Ok("bad-addr".to_string())),
-        Err(ConfigError::InvalidListenAddr {
-            var: Some(LISTEN_ADDR_ENV),
-            ..
-        })
-    ));
-
-    assert!(
-        SnsConfig::new()
-            .with_response_timeout(Duration::ZERO)
-            .is_err()
-    );
-    assert!(
-        SnsConfig::new()
-            .with_response_timeout(DELIVERY_RESPONSE_DEADLINE + Duration::from_secs(1))
-            .is_err()
-    );
-    assert!(
-        SnsConfig::new()
-            .with_response_timeout(DELIVERY_RESPONSE_DEADLINE)
-            .is_ok()
-    );
 }
 
 #[test]

@@ -52,7 +52,9 @@ impl Fixture {
 
     fn launch(&mut self, mut cmd: Command, path: &Path) {
         self.daemon = Some(
-            cmd.stdout(Stdio::piped())
+            // A test daemon must never consume messages from a developer's queue.
+            cmd.env_remove("T3_SIGNAL_SQS_QUEUE_URL")
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),

@@ -21,6 +21,10 @@ t3-signal-teams = { path = "../t3-signal-teams" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 base64 = "0.22"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

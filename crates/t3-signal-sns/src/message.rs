@@ -1,4 +1,4 @@
-//! Pure AWS SNS HTTP/HTTPS JSON envelope types and parser
+//! Pure AWS SNS JSON envelope types and parser
 //! (`docs/constraints/aws-sns-interface.md`).
 //!
 //! This module performs no I/O.
@@ -120,7 +120,7 @@ pub struct ConfirmationMessage {
     pub signing_cert_url: String,
 }
 
-/// A parsed Amazon SNS HTTP/HTTPS message envelope.
+/// A parsed Amazon SNS message envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnsMessage {
     /// A `Notification` published to a topic.
@@ -254,53 +254,4 @@ impl SnsMessage {
             }
         }
     }
-}
-
-/// Optional `x-amz-sns-*` headers extracted from an incoming HTTP POST request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SnsHeaders<'a> {
-    /// Value of `x-amz-sns-message-type`, if present.
-    pub message_type: Option<&'a str>,
-    /// Value of `x-amz-sns-message-id`, if present.
-    pub message_id: Option<&'a str>,
-    /// Value of `x-amz-sns-topic-arn`, if present.
-    pub topic_arn: Option<&'a str>,
-    /// Value of `x-amz-sns-subscription-arn`, if present.
-    pub subscription_arn: Option<&'a str>,
-}
-
-/// Verifies that any present `x-amz-sns-*` HTTP headers agree with the parsed JSON envelope.
-///
-/// # Errors
-///
-/// [`SnsError::HeaderMismatch`] when a present header disagrees with the JSON body.
-pub fn check_headers(headers: &SnsHeaders<'_>, message: &SnsMessage) -> Result<(), SnsError> {
-    if let Some(value) = headers.message_type
-        && value != message.message_type()
-    {
-        return Err(SnsError::HeaderMismatch {
-            header: "x-amz-sns-message-type",
-            header_value: value.to_string(),
-            body_value: message.message_type().to_string(),
-        });
-    }
-    if let Some(value) = headers.message_id
-        && value != message.message_id()
-    {
-        return Err(SnsError::HeaderMismatch {
-            header: "x-amz-sns-message-id",
-            header_value: value.to_string(),
-            body_value: message.message_id().to_string(),
-        });
-    }
-    if let Some(value) = headers.topic_arn
-        && value != message.topic_arn()
-    {
-        return Err(SnsError::HeaderMismatch {
-            header: "x-amz-sns-topic-arn",
-            header_value: value.to_string(),
-            body_value: message.topic_arn().to_string(),
-        });
-    }
-    Ok(())
 }
