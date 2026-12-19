@@ -139,6 +139,16 @@ impl TestHarness {
         clock_time: UtcTimestamp,
         outbound_delay: Option<Duration>,
     ) -> Self {
+        Self::start_with_capacity(initial_topics, config, clock_time, outbound_delay, 32).await
+    }
+
+    async fn start_with_capacity(
+        initial_topics: &[&str],
+        config: SnsConfig,
+        clock_time: UtcTimestamp,
+        outbound_delay: Option<Duration>,
+        channel_capacity: usize,
+    ) -> Self {
         // Local HTTP server acting as the remote SubscribeURL confirmation target.
         let local_confirm_hits = Arc::new(Mutex::new(Vec::<String>::new()));
         let confirm_router = Router::new()
@@ -175,7 +185,7 @@ impl TestHarness {
         for arn in initial_topics {
             topics.insert(topic_target(arn)).await;
         }
-        let (change_tx, changes) = mpsc::channel(32);
+        let (change_tx, changes) = mpsc::channel(channel_capacity);
 
         let server = SnsServer::bind_with_parts(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -603,6 +613,46 @@ async fn req_sns_05_endpoint_deduplicates_notification_by_message_id() {
     assert_eq!(harness.post_sns(&notif2).await.status().as_u16(), 200);
     let second = harness.changes.recv().await.expect("second change");
     assert_eq!(second.summary, "Build recovered");
+}
+
+#[tokio::test]
+async fn req_sns_05_endpoint_concurrent_duplicates_under_backpressure_get_200_and_one_change() {
+    // One-slot channel with daemon defaults: fill it with a different notification so that
+    // both copies of the retried notification must wait for capacity.
+    let mut harness = TestHarness::start_with_capacity(
+        &[TOPIC_A],
+        SnsConfig::default(),
+        now_timestamp(),
+        None,
+        1,
+    )
+    .await;
+    harness.confirm_topic(TOPIC_A, "sub-backpressure").await;
+
+    let make = |id: &str, subject: &str| {
+        sign_message(
+            primary_identity(),
+            SignatureVersion::V2,
+            make_notification(TOPIC_A, id, Some(subject), "details", BTreeMap::new()),
+        )
+    };
+    let filler = make("filler-id", "Filler");
+    let dup = make("backpressure-id", "Backpressure");
+    assert_eq!(harness.post_sns(&filler).await.status().as_u16(), 200);
+
+    let mut changes = std::mem::replace(&mut harness.changes, mpsc::channel(1).1);
+    let drain = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let first = changes.recv().await.expect("filler change");
+        assert_eq!(first.summary, "Filler");
+    };
+    let (r1, r2, ()) = tokio::join!(harness.post_sns(&dup), harness.post_sns(&dup), drain);
+    assert_eq!(r1.status().as_u16(), 200);
+    assert_eq!(r2.status().as_u16(), 200);
+
+    let change = changes.recv().await.expect("one change");
+    assert_eq!(change.summary, "Backpressure");
+    assert!(changes.try_recv().is_err());
 }
 
 #[tokio::test]

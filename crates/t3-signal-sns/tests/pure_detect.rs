@@ -521,10 +521,9 @@ fn pure_header_consistency_and_config_validation() {
 }
 
 #[test]
-fn req_sns_05_accepted_message_id_stays_duplicate_after_many_later_messages_with_default_config() {
-    // The daemon builds its state from the default configuration; it must not bound the
-    // number of remembered MessageIds.
-    let _config = SnsConfig::default();
+fn req_sns_05_accepted_message_id_stays_duplicate_after_many_later_messages() {
+    // `SnsState::new()` is the state the daemon builds (`SnsConfig` has no deduplication
+    // setting); it must not bound the number of remembered MessageIds.
     let subscribed = BTreeSet::from([topic_target(TOPIC_A)]);
     let mut state = SnsState::new();
     let notification = |id: &str| {
