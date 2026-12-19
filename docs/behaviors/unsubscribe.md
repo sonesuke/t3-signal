@@ -59,8 +59,8 @@ A level of `subscriptions` has three parts, separated by commas:
 
 | Level | Meaning |
 | --- | --- |
-| `accepts posts` | The key's `thread`, and the `thread` of every record with the key's `source` and `target`, accept a posted `notification`. |
-| `rejects posts` | The key's `thread`, and the `thread` of every record with the key's `source` and `target`, reject a posted `notification`. |
+| `accepts posts` | The key's `thread` accepts a posted `notification`. |
+| `rejects posts` | The key's `thread` rejects a posted `notification`. |
 
 ### Argument factor: `source`
 

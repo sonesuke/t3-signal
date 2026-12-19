@@ -59,8 +59,8 @@ A level of `subscriptions` has three parts, separated by commas:
 
 | Level | Meaning |
 | --- | --- |
-| `accepts posts` | The key's `thread`, and the `thread` of every record with the key's `source` and `target`, accept a posted `notification`. |
-| `rejects posts` | The key's `thread`, and the `thread` of every record with the key's `source` and `target`, reject a posted `notification`. |
+| `accepts posts` | The key's `thread` accepts a posted `notification`. |
+| `rejects posts` | The key's `thread` rejects a posted `notification`. |
 
 ## Guard
 
@@ -84,13 +84,13 @@ A level of `subscriptions` has three parts, separated by commas:
 | any level | `not subscribed, target has no others` | `unchanged` | any level | empty | empty | every factor unchanged |
 | any level | `not subscribed, target has no others` | `changed` | any level | empty | empty | `source state` becomes `unchanged`; every other factor unchanged |
 | any level | `subscribed` or `target has others` | `unchanged` | `accepts posts` or `rejects posts` | empty | empty | every factor unchanged |
-| any level | `subscribed` or `target has others` | `changed` | `accepts posts` | empty | empty | one `notification` per subscription delivered in the fixed format; `source state` becomes `unchanged`; every other factor unchanged |
-| any level | `subscribed` or `target has others` | `changed` | `rejects posts` | empty | `delivery failure line` | delivery retried up to 3 times with exponential backoff, then the failure recorded; the subscription kept; `source state` becomes `unchanged`; every other factor unchanged |
+| any level | `subscribed` | `changed` | `accepts posts` | empty | empty | one `notification` delivered in the fixed format to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged |
+| any level | `subscribed` | `changed` | `rejects posts` | empty | `delivery failure line` | delivery retried up to 3 times with exponential backoff, then the failure recorded; the subscription kept; `source state` becomes `unchanged`; every other factor unchanged |
+| any level | `not subscribed, target has others` | `changed` | any level | empty | empty | no `notification` to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged |
 
 - A cell that lists several levels stands for one combination per listed level, with the same expected value for each. A cell that says any level stands for every level of that factor.
 - `unchanged` in `state after` means the factor keeps its level; every factor unchanged means every factor keeps its level.
-- In `state after`, a subscription is a record with the key's `source` and `target`.
-- Each subscription is treated with the `post acceptance` level of its own T3 Code thread; when the threads of several subscriptions differ in acceptance, each subscription gets the expected value of its own level.
+- The three rows with `changed` and `subscribed` or `not subscribed, target has others` state what one run does for the key's `thread`: its `standard output`, its `standard error`, and its `notification`. In `state after`, the subscription is the key's record. One run does this for every key with the key's `source` and `target`, so each subscription gets the row of the key made of its own `thread`, with the `post acceptance` of that `thread`; when the threads of several subscriptions differ in acceptance, each subscription gets the expected value of its own level.
 - Exponential backoff: the wait before each retry is twice the one before.
 - `delivery failure line`: one line that names the `source`, the `target`, and the `thread` of the failed delivery.
 
@@ -115,6 +115,6 @@ A level of `subscriptions` has three parts, separated by commas:
 
 - **`REQ-WATCH-01` (no change):** When `source state` is `unchanged`, `watch-and-notify` posts no `notification`, writes nothing on standard output or standard error, and leaves every factor unchanged.
 - **`REQ-WATCH-02` (no subscription):** When `source state` is `changed` and `subscriptions` is `not subscribed, target has no others`, `watch-and-notify` posts no `notification`, writes nothing on standard output or standard error, sets `source state` to `unchanged`, and leaves `subscriptions` unchanged.
-- **`REQ-WATCH-03` (delivered):** When `source state` is `changed`, `subscriptions` is `subscribed` or `target has others`, and `post acceptance` is `accepts posts`, `watch-and-notify` posts one `notification` in the fixed format to the T3 Code thread of each subscription for the key's `source` and `target`, writes nothing on standard output or standard error, sets `source state` to `unchanged`, and leaves `subscriptions` unchanged.
+- **`REQ-WATCH-03` (delivered):** When `source state` is `changed`, `subscriptions` is `subscribed`, and `post acceptance` is `accepts posts`, `watch-and-notify` posts one `notification` in the fixed format to the key's `thread`, writes nothing on standard output or standard error, sets `source state` to `unchanged`, and leaves `subscriptions` unchanged.
 - **`REQ-WATCH-04` (fixed format):** Every `notification` is a Markdown block of exactly six lines: `### t3-signal: <source> change`, `- source: <source>`, `- target: <target>`, `- change: <one line>`, `- at: <ISO-8601 UTC timestamp>`, and `- link: <URL or none>`, with the values stated under Expected Values.
-- **`REQ-WATCH-05` (failed delivery):** When `source state` is `changed`, `subscriptions` is `subscribed` or `target has others`, and `post acceptance` is `rejects posts`, `watch-and-notify` retries the delivery up to 3 times with exponential backoff, then writes one `delivery failure line` on standard error, keeps the subscription, sets `source state` to `unchanged`, and writes nothing on standard output.
+- **`REQ-WATCH-05` (failed delivery):** When `source state` is `changed`, `subscriptions` is `subscribed`, and `post acceptance` is `rejects posts`, `watch-and-notify` retries the delivery to the key's `thread` up to 3 times with exponential backoff, then writes one `delivery failure line` on standard error, keeps the subscription, sets `source state` to `unchanged`, and writes nothing on standard output.
