@@ -17,6 +17,10 @@
 //!   seconds of `Retry-After` have elapsed, or once the exponential backoff has elapsed when the
 //!   header is absent ([`crate::throttle`]).
 //! - **Interval:** [`Adapter::run`] waits [`Config::poll_interval`] between two rounds.
+//! - **Links and pages:** a `@odata.nextLink` or `@odata.deltaLink` is requested only when it is
+//!   on the configured Microsoft Graph ([`crate::target::is_on_graph`]), so the bearer token is
+//!   never sent to another host; and a round reads at most [`Config::max_pages_per_round`] pages,
+//!   so links that do not advance end in [`AdapterError::TooManyPages`].
 //!
 //! The time and the waits go through [`Clock`], so that a test can pass paused time. The
 //! failures of a round are values of [`AdapterError`]: one target failing does not stop the
@@ -34,7 +38,7 @@ use ureq::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use crate::delta::{DeltaPage, DeltaState, Next, detect};
 use crate::error::AdapterError;
 use crate::message::ChangeContext;
-use crate::target::ChannelTarget;
+use crate::target::{ChannelTarget, is_on_graph};
 use crate::throttle::{MAX_THROTTLE_RETRIES, throttle_wait};
 use crate::token::{Token, TokenError};
 
@@ -45,6 +49,11 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The time limit of one HTTP request.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most pages one round reads: the initial or delta request and the `@odata.nextLink` that
+/// follow it, restarts included. Ten thousand pages hold more messages than any channel has,
+/// so a round that reaches the bound has links that do not advance.
+pub const MAX_PAGES_PER_ROUND: usize = 10_000;
 
 /// The environment variable of the tenant id.
 pub const ENV_TENANT_ID: &str = "T3_SIGNAL_TEAMS_TENANT_ID";
@@ -94,6 +103,9 @@ pub struct Config {
     pub poll_interval: Duration,
     /// The time limit of one HTTP request: [`DEFAULT_REQUEST_TIMEOUT`].
     pub request_timeout: Duration,
+    /// The most pages one round reads before [`AdapterError::TooManyPages`]:
+    /// [`MAX_PAGES_PER_ROUND`].
+    pub max_pages_per_round: usize,
 }
 
 impl fmt::Debug for Config {
@@ -109,6 +121,7 @@ impl fmt::Debug for Config {
             .field("teams_base_url", &self.teams_base_url)
             .field("poll_interval", &self.poll_interval)
             .field("request_timeout", &self.request_timeout)
+            .field("max_pages_per_round", &self.max_pages_per_round)
             .finish()
     }
 }
@@ -132,6 +145,7 @@ impl Config {
             teams_base_url: TEAMS_BASE_URL.to_string(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_pages_per_round: MAX_PAGES_PER_ROUND,
         }
     }
 
@@ -340,7 +354,14 @@ impl Adapter {
         let mut url = state.start_url(&initial).to_string();
         let mut restarted = false;
         let mut changes = Vec::new();
+        let mut pages = 0usize;
         loop {
+            if pages >= self.config.max_pages_per_round {
+                return Err(AdapterError::TooManyPages {
+                    max_pages: self.config.max_pages_per_round,
+                });
+            }
+            pages += 1;
             let response = self.get(&url)?;
             match response.status {
                 OK => {
@@ -359,6 +380,15 @@ impl Adapter {
                             .iter()
                             .map(|message| message.to_change(&context, noticed_at)),
                     );
+                    // A link of the page is followed or kept only when it is on the configured
+                    // Microsoft Graph; a link to another host is never requested with the token,
+                    // and never kept.
+                    let link = match &detection.next {
+                        Next::More(link) | Next::Complete(link) => link,
+                    };
+                    if !is_on_graph(&self.config.graph_base_url, link) {
+                        return Err(AdapterError::ForeignLink(link.clone()));
+                    }
                     match detection.next {
                         Next::More(next) => url = next,
                         Next::Complete(delta) => {
@@ -383,13 +413,21 @@ impl Adapter {
         }
     }
 
-    /// Sends `GET url` and returns the response. After a 429 response the request is sent again
-    /// once the wait of `REQ-TEAMS-06` has elapsed, at most [`MAX_THROTTLE_RETRIES`] times. A
-    /// 401 response drops the kept token, so that the next request obtains a new one.
+    /// Sends `GET url` and returns the response. `url` must be on the configured Microsoft Graph
+    /// ([`is_on_graph`]), or it is [`AdapterError::ForeignLink`] and is not requested: a
+    /// `@odata.nextLink` or `@odata.deltaLink` of a page never sends the bearer token to another
+    /// host. After a 429 response the request is sent again once the wait of `REQ-TEAMS-06` has
+    /// elapsed, at most [`MAX_THROTTLE_RETRIES`] times, and the access token is taken before
+    /// every attempt, so that a retry after a wait re-checks whether the token must be replaced
+    /// before it expires (`REQ-TEAMS-05`). A 401 response drops the kept token, so that the next
+    /// request obtains a new one.
     fn get(&mut self, url: &str) -> Result<HttpResponse, AdapterError> {
-        let token = self.access_token()?;
+        if !is_on_graph(&self.config.graph_base_url, url) {
+            return Err(AdapterError::ForeignLink(url.to_string()));
+        }
         let mut throttled = 0u32;
         loop {
+            let token = self.access_token()?;
             let response = HttpResponse::read(
                 self.http
                     .get(url)

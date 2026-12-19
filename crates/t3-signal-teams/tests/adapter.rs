@@ -22,8 +22,8 @@ use common::{
 use serde_json::{Value, json};
 use t3_signal_core::{Source, Target, UtcTimestamp};
 use t3_signal_teams::{
-    Adapter, AdapterError, Config, ConfigError, DeltaError, MAX_THROTTLE_RETRIES, MalformedTarget,
-    Part, TokenError,
+    Adapter, AdapterError, Config, ConfigError, DeltaError, MAX_PAGES_PER_ROUND,
+    MAX_THROTTLE_RETRIES, MalformedTarget, Part, TokenError,
 };
 
 const INTERVAL: Duration = Duration::from_secs(60);
@@ -53,6 +53,11 @@ struct Fixture {
 /// The adapter configured for the fake server: Graph and the token endpoint are on its local
 /// port, and a round is one minute apart.
 fn fixture() -> Fixture {
+    fixture_configured(|_| {})
+}
+
+/// [`fixture`] with `tune` applied to the configuration before the adapter is built.
+fn fixture_configured(tune: impl FnOnce(&mut Config)) -> Fixture {
     let clock = PausedClock::at(T0);
     let server = FakeServer::start(Arc::clone(&clock));
     let mut config = Config::new(TENANT_ID, CLIENT_ID, CLIENT_SECRET);
@@ -60,6 +65,7 @@ fn fixture() -> Fixture {
     config.login_base_url = server.base_url.clone();
     config.poll_interval = INTERVAL;
     config.request_timeout = Duration::from_secs(5);
+    tune(&mut config);
     let adapter = Adapter::new(config, clock.clone());
     Fixture {
         adapter,
@@ -263,6 +269,74 @@ fn req_teams_05_unexpected_token_response_is_an_error_value_and_no_graph_request
     // A good token response after the failures lets the round complete.
     assert!(poll_changes(&mut f).is_empty());
     assert_eq!(f.server.graph_requests().len(), 1);
+}
+
+#[test]
+fn req_teams_05_token_is_replaced_before_a_retried_request_after_429_responses() {
+    let mut f = fixture();
+    let (d1, d2) = (f.server.delta_url("d1"), f.server.delta_url("d2"));
+    let mut script = vec![token("token-1", 3599), ok(delta_page(&d1, vec![]))];
+    script.extend((0..MAX_THROTTLE_RETRIES).map(|_| with_status(429, &[], "")));
+    script.push(token("token-2", 3599));
+    script.push(ok(delta_page(&d2, vec![])));
+    f.server.push_all(script);
+
+    // Round 1 at T0: token-1, valid for 3599 seconds and replaced from T0 + 3539 on.
+    assert!(poll_changes(&mut f).is_empty());
+    // The round starts 31 seconds before the replacement. Five 429 responses without
+    // `Retry-After` make the adapter wait 2, 4, 8, 16, and 32 seconds; the fifth retry goes out
+    // 31 seconds after the replacement began, so it must carry a new token.
+    f.clock.advance(Duration::from_secs(3539 - 31));
+    assert!(poll_changes(&mut f).is_empty());
+    assert_eq!(
+        graph_times(&f),
+        [
+            T0,
+            T0 + 3508,
+            T0 + 3510,
+            T0 + 3514,
+            T0 + 3522,
+            T0 + 3538,
+            T0 + 3570
+        ]
+    );
+    assert_eq!(
+        f.clock.waits(),
+        [
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32)
+        ]
+    );
+    assert_eq!(
+        graph_authorizations(&f),
+        [
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-1".to_string()),
+            Some("Bearer token-2".to_string())
+        ],
+        "the request at T0 + 3538 still carries token-1 (one second before the replacement) and the retry at T0 + 3570 carries token-2"
+    );
+    // The new token was requested after the fifth 429 response and before the retry that
+    // carries it.
+    let requests = f.server.requests();
+    assert_eq!(requests.len(), 2 + 5 + 2);
+    assert!(
+        requests[7]
+            .target
+            .starts_with(&format!("/{TENANT_ID}/oauth2/"))
+    );
+    assert_eq!(requests[7].at, T0 + 3570);
+    assert!(requests[8].target.starts_with("/teams/"));
+    assert_eq!(requests[8].header("Authorization"), Some("Bearer token-2"));
+    assert_eq!(f.server.token_requests().len(), 2);
+    assert_eq!(f.adapter.delta_link(&target()), Some(d2.as_str()));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -658,6 +732,75 @@ fn req_teams_08_410_gone_of_the_restarting_request_is_an_error_and_the_next_roun
     assert_eq!(f.adapter.delta_link(&target()), Some(d2.as_str()));
 }
 
+#[test]
+fn req_teams_08_a_link_to_another_host_is_never_requested_with_the_token_nor_kept() {
+    let mut f = fixture();
+    let (d1, d2) = (f.server.delta_url("d1"), f.server.delta_url("d2"));
+    let elsewhere = "https://elsewhere.example/teams/t/channels/c/messages/delta";
+    let other_scheme = format!(
+        "https://{}",
+        f.server.base_url.trim_start_matches("http://")
+    );
+    f.server.push_all([
+        token("token-1", 3599),
+        ok(delta_page(&d1, vec![])),
+        // A next link to another host, with a message on the page.
+        ok(next_page(
+            &format!("{elsewhere}?$skiptoken=n1"),
+            vec![message("1", "Alice", "read before the link", false)],
+        )),
+        // A next link to the same host under another scheme.
+        ok(next_page(&other_scheme, vec![])),
+        // A delta link to another host.
+        ok(delta_page(&format!("{elsewhere}?$deltatoken=d2"), vec![])),
+        ok(delta_page(
+            &d2,
+            vec![message("2", "Alice", "after the bad links", false)],
+        )),
+    ]);
+
+    assert!(poll_changes(&mut f).is_empty());
+    let expected: [String; 3] = [
+        format!("{elsewhere}?$skiptoken=n1"),
+        other_scheme.clone(),
+        format!("{elsewhere}?$deltatoken=d2"),
+    ];
+    for (round, link) in expected.iter().enumerate() {
+        let error = poll_error(&mut f);
+        assert!(
+            matches!(&error, AdapterError::ForeignLink(url) if url == link),
+            "round {}: {error}",
+            round
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("the link {link} is not on the configured Microsoft Graph")
+        );
+        assert!(!error.to_string().contains('\n'));
+        assert_eq!(
+            f.adapter.delta_link(&target()),
+            Some(d1.as_str()),
+            "round {round}"
+        );
+        // Nothing was requested beyond the kept delta link: the token went to no other host.
+        assert_eq!(f.server.requests().len(), 2 + round + 1, "round {round}");
+        assert_eq!(
+            graph_targets(&f).last(),
+            Some(&path_of(&d1)),
+            "round {round}"
+        );
+    }
+    // A failed round reports nothing and keeps d1, so Microsoft Graph would answer the next
+    // round from d1 with the same changes again; here the page scripted for d1 carries one.
+    let changes = poll_changes(&mut f);
+    let summaries: Vec<&str> = changes
+        .iter()
+        .map(|change| change.summary.as_str())
+        .collect();
+    assert_eq!(summaries, ["new message from Alice: after the bad links"]);
+    assert_eq!(f.adapter.delta_link(&target()), Some(d2.as_str()));
+}
+
 // ---------------------------------------------------------------------------------------
 // Explicit Error Handling: an unexpected response is a value, and the adapter goes on
 // ---------------------------------------------------------------------------------------
@@ -793,6 +936,45 @@ fn a_request_that_does_not_complete_is_an_error_value_and_the_next_round_goes_on
 }
 
 #[test]
+fn a_round_that_reads_more_pages_than_the_bound_is_an_error_value() {
+    let bound = 3;
+    let mut f = fixture_configured(|config| config.max_pages_per_round = bound);
+    let (n1, d1) = (f.server.next_url("n1"), f.server.delta_url("d1"));
+    // Every page says the next page is `n1`: the links do not advance.
+    f.server.push_all([
+        token("token-1", 3599),
+        ok(next_page(
+            &n1,
+            vec![message("1", "Alice", "first page", false)],
+        )),
+        ok(next_page(&n1, vec![])),
+        ok(next_page(&n1, vec![])),
+        ok(delta_page(&d1, vec![message("2", "Alice", "after", false)])),
+    ]);
+
+    let error = poll_error(&mut f);
+    assert!(
+        matches!(&error, AdapterError::TooManyPages { max_pages } if *max_pages == bound),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!("the round read {bound} pages without reaching @odata.deltaLink")
+    );
+    // The initial request, then the two following pages, both to `n1`.
+    assert_eq!(
+        graph_targets(&f),
+        [initial_target(), path_of(&n1), path_of(&n1)]
+    );
+    assert_eq!(f.adapter.delta_link(&target()), None, "nothing is kept");
+
+    // The next round starts again from the initial delta request and goes on.
+    assert!(poll_changes(&mut f).is_empty());
+    assert_eq!(graph_targets(&f)[3], initial_target());
+    assert_eq!(f.adapter.delta_link(&target()), Some(d1.as_str()));
+}
+
+#[test]
 fn a_401_drops_the_kept_token_so_the_next_round_obtains_a_new_one() {
     let mut f = fixture();
     let (d1, d2) = (f.server.delta_url("d1"), f.server.delta_url("d2"));
@@ -923,6 +1105,7 @@ fn configuration_is_read_from_the_environment_and_refuses_missing_or_empty_value
     assert_eq!(config.teams_base_url, "https://teams.microsoft.com");
     assert_eq!(config.poll_interval, Duration::from_secs(60));
     assert_eq!(config.request_timeout, Duration::from_secs(30));
+    assert_eq!(config.max_pages_per_round, MAX_PAGES_PER_ROUND);
     assert_eq!(
         config.token_url(),
         "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"

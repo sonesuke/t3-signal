@@ -31,6 +31,13 @@ pub enum AdapterError {
     /// Microsoft Graph kept answering 429 after [`crate::MAX_THROTTLE_RETRIES`] retries
     /// (`REQ-TEAMS-06`).
     Throttled,
+    /// A `@odata.nextLink` or `@odata.deltaLink` is not on the configured Microsoft Graph: another
+    /// scheme or authority, or a path outside the base. It was not requested, so the bearer token
+    /// did not reach another host; the kept delta link is as it was.
+    ForeignLink(String),
+    /// A round read `max_pages` pages ([`crate::Config::max_pages_per_round`]) without reaching
+    /// `@odata.deltaLink`: the links do not advance. The kept delta link is as it was.
+    TooManyPages { max_pages: usize },
     /// A request did not complete: no connection, a TLS failure, a timeout, or an invalid URL.
     Transport(ureq::Error),
 }
@@ -57,6 +64,15 @@ impl fmt::Display for AdapterError {
                 "Microsoft Graph kept answering 429 after {} retries",
                 crate::MAX_THROTTLE_RETRIES
             ),
+            Self::ForeignLink(url) => write!(
+                f,
+                "the link {} is not on the configured Microsoft Graph",
+                collapse_whitespace(url)
+            ),
+            Self::TooManyPages { max_pages } => write!(
+                f,
+                "the round read {max_pages} pages without reaching @odata.deltaLink"
+            ),
             Self::Transport(error) => write!(f, "the request did not complete: {error}"),
         }
     }
@@ -69,7 +85,11 @@ impl std::error::Error for AdapterError {
             Self::Token(error) => Some(error),
             Self::Page(error) => Some(error),
             Self::Transport(error) => Some(error),
-            Self::Status { .. } | Self::GoneAfterRestart | Self::Throttled => None,
+            Self::Status { .. }
+            | Self::GoneAfterRestart
+            | Self::Throttled
+            | Self::ForeignLink(_)
+            | Self::TooManyPages { .. } => None,
         }
     }
 }

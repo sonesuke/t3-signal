@@ -5,6 +5,9 @@
 //! `02bd9fd6-8f93-4758-87c3-1fb7b40457c5/19:2f9d5efd-12f9-4c0b-9c83-ecb1a6f4b3e4_thread.tacv2`.
 //! Each id is non-empty and has no whitespace and no control character; the channel id has no
 //! `/`. A target of any other form is a value of [`MalformedTarget`].
+//!
+//! [`is_on_graph`] tells whether a `@odata.nextLink` or `@odata.deltaLink` of a page is on the
+//! configured Microsoft Graph, which is the condition for sending it the bearer token.
 
 use std::fmt;
 use std::str::FromStr;
@@ -130,6 +133,43 @@ impl fmt::Display for ChannelTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.team_id, self.channel_id)
     }
+}
+
+/// Whether `url` is on the Microsoft Graph that `graph_base_url` names: the same scheme and
+/// the same authority (`host` or `host:port`, compared without case), and a path that is the
+/// base's path or under it. The `@odata.nextLink` and `@odata.deltaLink` of a page are requested
+/// with the bearer token only when this holds, so a link to another host never gets the token.
+/// A base without a path accepts every path; a URL without `scheme://authority` is on no Graph.
+#[must_use]
+pub fn is_on_graph(graph_base_url: &str, url: &str) -> bool {
+    let Some((base_scheme, base_authority, base_path)) =
+        split_url(graph_base_url.trim_end_matches('/'))
+    else {
+        return false;
+    };
+    let Some((scheme, authority, path)) = split_url(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case(base_scheme)
+        && authority.eq_ignore_ascii_case(base_authority)
+        && (base_path == "/" || path == base_path || path.starts_with(&format!("{base_path}/")))
+}
+
+/// The `scheme`, the `authority`, and the path (with its leading `/`, without its query) of an
+/// absolute URL `scheme://authority/path?query`; a URL with no scheme, no authority, or no
+/// authority followed by `://` is `None`.
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let slash = rest.as_bytes().iter().position(|&b| b == b'/');
+    let (authority, path) = match slash {
+        Some(index) => rest.split_at(index),
+        None => (rest, "/"),
+    };
+    if scheme.is_empty() || authority.is_empty() {
+        return None;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    Some((scheme, authority, path))
 }
 
 /// Whether `c` has no place in a team id or a channel id.

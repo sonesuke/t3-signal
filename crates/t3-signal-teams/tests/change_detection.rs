@@ -13,7 +13,7 @@ use t3_signal_core::{Source, UtcTimestamp};
 use t3_signal_teams::{
     BACKOFF_FIRST_WAIT, ChannelTarget, DeltaError, DeltaPage, DeltaState, MAX_THROTTLE_RETRIES,
     MalformedTarget, Message, Next, Part, REFRESH_MARGIN, Token, TokenError, backoff_wait, detect,
-    retry_after, throttle_wait,
+    is_on_graph, retry_after, throttle_wait,
 };
 
 /// 2026-01-01T00:00:00Z
@@ -160,6 +160,63 @@ fn target_form_malformed_values_are_values_of_the_named_error_type() {
         assert!(line.starts_with("not <team-id>/<channel-id>: "), "{line}");
         assert!(!line.contains('\n'), "{line}");
     }
+}
+
+#[test]
+fn is_on_graph_requires_the_same_scheme_and_authority_and_a_path_under_the_base() {
+    let base = "https://graph.microsoft.com/v1.0";
+    for on_graph in [
+        "https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/delta?$skiptoken=abc",
+        "https://graph.microsoft.com/v1.0",
+        "https://graph.microsoft.com/v1.0?x",
+        "HTTPS://GRAPH.MICROSOFT.COM/v1.0/teams/t",
+    ] {
+        assert!(is_on_graph(base, on_graph), "{on_graph}");
+    }
+    assert!(is_on_graph(
+        "https://graph.microsoft.com/v1.0/",
+        "https://graph.microsoft.com/v1.0/teams"
+    ));
+    // A base without a path accepts every path of its origin.
+    assert!(is_on_graph(
+        "http://127.0.0.1:4000",
+        "http://127.0.0.1:4000/anything"
+    ));
+    assert!(is_on_graph(
+        "http://127.0.0.1:4000/",
+        "http://127.0.0.1:4000/anything"
+    ));
+    assert!(is_on_graph(
+        "https://graph.microsoft.com",
+        "https://graph.microsoft.com/v1.0/teams"
+    ));
+
+    for other in [
+        "http://graph.microsoft.com/v1.0/teams",
+        "https://graph.microsoft.com:444/v1.0/teams",
+        // An explicit port is another authority, the default one included.
+        "https://graph.microsoft.com:443/v1.0/teams",
+        "https://graph.microsoft.com.evil.example/v1.0/teams",
+        "https://graph.microsoft.com@evil.example/v1.0/teams",
+        "https://evil.example/v1.0/teams",
+        "https://graph.microsoft.com/v1.0evil/teams",
+        "https://graph.microsoft.com/v1",
+        "https://graph.microsoft.com/v2.0/teams",
+        "https://graph.microsoft.com/",
+        "https://graph.microsoft.com",
+        "teams/t/channels/c/messages/delta",
+        "/v1.0/teams",
+        "",
+    ] {
+        assert!(!is_on_graph(base, other), "{other}");
+    }
+    // A base that is not an absolute URL is on no Graph.
+    assert!(!is_on_graph(
+        "graph.microsoft.com",
+        "https://graph.microsoft.com/v1.0"
+    ));
+    assert!(!is_on_graph("", "https://graph.microsoft.com/v1.0"));
+    assert!(!is_on_graph("https://", "https://graph.microsoft.com/v1.0"));
 }
 
 // ---------------------------------------------------------------------------------------
