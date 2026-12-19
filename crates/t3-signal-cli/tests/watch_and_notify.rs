@@ -323,6 +323,150 @@ async fn req_watch_02_returning_targets_skip_gap_even_after_a_failed_baseline() 
 }
 
 #[tokio::test]
+async fn req_watch_03_failed_restart_delivers_once_per_continuous_thread() {
+    check_failed_restart(false).await;
+}
+
+#[tokio::test]
+async fn req_watch_02_failed_restart_does_not_replay_across_a_gap() {
+    check_failed_restart(true).await;
+}
+
+fn failed_round(graph: &FakeServer) {
+    let page = json!({
+        "@odata.nextLink": graph.next_url("next"),
+        "value": [{"id": "observed", "body": {"content": "observed"}}]
+    });
+    graph.push_all([
+        ok(page.to_string()),
+        teams::with_status(410, &[], ""),
+        teams::with_status(503, &[], "unavailable"),
+    ]);
+}
+
+#[tokio::test]
+async fn req_watch_02_new_watch_skips_changes_from_a_failed_first_round() {
+    let f = Fixture::start(false).await;
+    let channel = teams::target();
+    let page = |id| {
+        ok(json!({
+            "@odata.deltaLink": f.graph.delta_url(id),
+            "value": [{"id": id, "body": {"content": id}}]
+        })
+        .to_string())
+    };
+    f.graph
+        .push_all([teams::token("token", 3600), page("initial")]);
+    f.command(&["subscribe", "microsoft-teams", channel.as_str(), "a"]);
+    until(|| !f.graph.graph_requests().is_empty()).await;
+    f.command(&["unsubscribe", "microsoft-teams", channel.as_str(), "a"]);
+
+    // The new watch reads the old cursor before it can establish its own baseline.
+    failed_round(&f.graph);
+    f.graph.push_all([page("observed"), page("later")]);
+    f.command(&["subscribe", "microsoft-teams", channel.as_str(), "c"]);
+    until(|| {
+        f.mcp.send_calls().iter().any(|send| {
+            send.tool_arguments.as_ref().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .contains("later")
+        })
+    })
+    .await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0].tool_arguments.as_ref().unwrap()["threadId"], "c");
+    f.finish("");
+}
+
+#[tokio::test]
+async fn req_watch_05_failed_restart_retries_one_delivery() {
+    let f = Fixture::start(false).await;
+    let channel = teams::target();
+    f.mcp.set_default_send(SendBehavior::HttpError {
+        status: 503,
+        body: String::new(),
+    });
+    let baseline = ok(json!({"@odata.deltaLink": f.graph.delta_url("initial")}).to_string());
+    f.graph
+        .push_all([teams::token("token", 3600), baseline.clone()]);
+    failed_round(&f.graph);
+    f.graph.push_all([baseline]);
+    f.command(&["subscribe", "microsoft-teams", channel.as_str(), "a"]);
+    until(|| f.mcp.send_calls().len() >= 4).await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), 4);
+    assert!(
+        sends
+            .iter()
+            .all(|s| s.tool_arguments == sends[0].tool_arguments)
+    );
+    assert_eq!(
+        f.command(&["list", "a"]),
+        format!("microsoft-teams\t{channel}\ta\n")
+    );
+    f.finish(&format!(
+        "delivery failed: source microsoft-teams, target {channel}, thread a\n"
+    ));
+}
+
+async fn check_failed_restart(gap: bool) {
+    let f = Fixture::start(false).await;
+    let channel = teams::target();
+    let command =
+        |action, thread| f.command(&[action, "microsoft-teams", channel.as_str(), thread]);
+    let message = |id| json!({"id": id, "body": {"content": id}});
+    let page = |id, values| {
+        ok(json!({
+            "@odata.deltaLink": f.graph.delta_url(id), "value": values
+        })
+        .to_string())
+    };
+    // Hold back the delta until both threads are subscribed.
+    f.graph
+        .push_all([teams::token("token", 3600), page("initial", vec![])]);
+    command("subscribe", "a");
+    command("subscribe", "b");
+    failed_round(&f.graph);
+    until(|| f.mcp.send_calls().len() >= 2).await;
+
+    if gap {
+        command("unsubscribe", "a");
+        command("unsubscribe", "b");
+        command("subscribe", "c");
+    }
+    f.graph.push_all([
+        page("recovered", vec![message("observed"), message("baseline")]),
+        page("end", vec![message("later")]),
+    ]);
+    let mut expected = vec![("a", "observed"), ("b", "observed")];
+    if gap {
+        expected.push(("c", "later"));
+    } else {
+        expected.extend([("a", "later"), ("b", "later")]);
+    }
+    until(|| f.mcp.send_calls().len() >= expected.len()).await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), expected.len());
+    for (thread, text) in expected {
+        assert!(
+            sends.iter().any(|send| {
+                let args = send.tool_arguments.as_ref().unwrap();
+                let body = args["message"].as_str().unwrap();
+                args["threadId"] == thread
+                    && body.contains(&format!("- target: {channel}\n"))
+                    && body
+                        .lines()
+                        .any(|line| line.starts_with("- change: ") && line.ends_with(text))
+            }),
+            "{sends:?}"
+        );
+    }
+    f.finish("");
+}
+
+#[tokio::test]
 async fn req_watch_03() {
     let f = Fixture::start(false).await;
     f.github.push_all([teams::with_status(500, &[], "failed")]);

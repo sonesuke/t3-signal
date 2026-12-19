@@ -816,6 +816,73 @@ fn req_teams_08_messages_read_before_a_410_gone_are_kept_and_the_restart_reports
 }
 
 #[test]
+fn req_teams_08_failed_restart_reports_changes_once_alongside_the_error() {
+    let mut f = fixture();
+    let d1 = f.server.delta_url("d1");
+    let next = f.server.next_url("next");
+    let recovered = f.server.delta_url("recovered");
+    let first = message("1", "Alice", "first", false);
+    f.server.push_all([
+        token("token", 3599),
+        ok(delta_page(&d1, vec![])),
+        ok(next_page(
+            &next,
+            vec![first.clone(), message("2", "Bob", "second", true)],
+        )),
+        with_status(410, &[], ""),
+        with_status(503, &[], "unavailable"),
+        ok(delta_page(&f.server.delta_url("other"), vec![])),
+        ok(delta_page(
+            &recovered,
+            vec![first, message("3", "Bob", "baseline", false)],
+        )),
+        ok(delta_page(
+            &f.server.delta_url("end"),
+            vec![message("4", "Alice", "later", false)],
+        )),
+    ]);
+
+    assert!(poll_changes(&mut f).is_empty());
+    f.clock.advance(TEST_INTERVAL);
+    let outcomes = f.adapter.poll(&[target(), other_target()]);
+    assert!(matches!(
+        outcomes[0].result,
+        Err(AdapterError::Status { status: 503, .. })
+    ));
+    assert!(outcomes[1].result.is_ok());
+    assert_eq!(f.adapter.delta_link(&target()), None);
+    let changes = &outcomes[0].changes_before_failed_restart;
+    assert_eq!(changes.len(), 2);
+    for (change, id, summary) in [
+        (&changes[0], "1", "new message from Alice: first"),
+        (&changes[1], "2", "edited message from Bob: second"),
+    ] {
+        assert_eq!(change.target, target());
+        assert_eq!(change.summary, summary);
+        assert_eq!(change.link, Some(deep_link(id, None)));
+        assert_eq!(change.noticed_at, UtcTimestamp::from_unix_seconds(T0 + 60));
+    }
+
+    f.clock.advance(TEST_INTERVAL);
+    assert!(poll_changes(&mut f).is_empty());
+    let later = poll_changes(&mut f);
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].summary, "new message from Alice: later");
+    assert_eq!(
+        graph_targets(&f),
+        [
+            initial_target(),
+            path_of(&d1),
+            path_of(&next),
+            initial_target(),
+            other_initial_target(),
+            initial_target(),
+            path_of(&recovered),
+        ]
+    );
+}
+
+#[test]
 fn req_teams_08_410_gone_of_the_restarting_request_is_an_error_and_the_next_round_starts_over() {
     let mut f = fixture();
     let (d1, d2) = (f.server.delta_url("d1"), f.server.delta_url("d2"));
