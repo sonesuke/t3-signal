@@ -1219,6 +1219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-signal-teams"
+version = "0.1.0"
+dependencies = [
+ "percent-encoding",
+ "rustls",
+ "serde",
+ "serde_json",
+ "t3-signal-core",
+ "ureq",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"

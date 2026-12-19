@@ -1,0 +1,93 @@
+//! The failures of the Microsoft Teams I/O adapter (design rule **Explicit Error Handling**).
+//!
+//! Every failure an input the daemon does not control can cause is a value of a named error
+//! type carried in a [`Result`]: the error type of the module that detects the failure, wrapped
+//! in [`AdapterError`] by the adapter. [`Adapter::poll`](crate::Adapter::poll) returns one value
+//! per target, so a failure of one target is handled while the adapter goes on with the others
+//! and with the next round.
+
+use std::fmt;
+
+use crate::delta::DeltaError;
+use crate::message::{collapse_whitespace, excerpt};
+use crate::target::MalformedTarget;
+use crate::token::TokenError;
+
+/// A failure of one round of polling one target.
+#[derive(Debug)]
+pub enum AdapterError {
+    /// The target is not `<team-id>/<channel-id>`; no request was made for it.
+    Target(MalformedTarget),
+    /// The token endpoint gave no usable access token (`REQ-TEAMS-05`).
+    Token(TokenError),
+    /// A response of Microsoft Graph is not a page of a delta response.
+    Page(DeltaError),
+    /// Microsoft Graph answered a status the adapter does not handle: not 200, 410, or 429.
+    /// `body` is the response body, with its whitespace collapsed and cut to one line.
+    Status { status: u16, body: String },
+    /// The request that restarted the synchronization after `410 Gone` got `410 Gone` too.
+    /// No delta link is kept, so the next round is a new first synchronization.
+    GoneAfterRestart,
+    /// Microsoft Graph kept answering 429 after [`crate::MAX_THROTTLE_RETRIES`] retries
+    /// (`REQ-TEAMS-06`).
+    Throttled,
+    /// A request did not complete: no connection, a TLS failure, a timeout, or an invalid URL.
+    Transport(ureq::Error),
+}
+
+impl fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Target(error) => write!(f, "the target is {error}"),
+            Self::Token(error) => write!(f, "no access token: {error}"),
+            Self::Page(error) => write!(f, "unexpected response of Microsoft Graph: {error}"),
+            Self::Status { status, body } => {
+                let text = collapse_whitespace(body);
+                if text.is_empty() {
+                    write!(f, "Microsoft Graph answered {status}")
+                } else {
+                    write!(f, "Microsoft Graph answered {status}: {}", excerpt(&text))
+                }
+            }
+            Self::GoneAfterRestart => f.write_str(
+                "Microsoft Graph answered 410 Gone again to the request that restarted the synchronization",
+            ),
+            Self::Throttled => write!(
+                f,
+                "Microsoft Graph kept answering 429 after {} retries",
+                crate::MAX_THROTTLE_RETRIES
+            ),
+            Self::Transport(error) => write!(f, "the request did not complete: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AdapterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Target(error) => Some(error),
+            Self::Token(error) => Some(error),
+            Self::Page(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::Status { .. } | Self::GoneAfterRestart | Self::Throttled => None,
+        }
+    }
+}
+
+impl From<DeltaError> for AdapterError {
+    fn from(error: DeltaError) -> Self {
+        Self::Page(error)
+    }
+}
+
+impl From<MalformedTarget> for AdapterError {
+    fn from(error: MalformedTarget) -> Self {
+        Self::Target(error)
+    }
+}
+
+impl From<TokenError> for AdapterError {
+    fn from(error: TokenError) -> Self {
+        Self::Token(error)
+    }
+}
