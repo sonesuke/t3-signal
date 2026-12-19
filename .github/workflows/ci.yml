@@ -41,3 +41,9 @@ jobs:
         run: |
           nix develop .#ci --accept-flake-config --command tofu fmt -check -recursive bootstrap
           nix develop .#ci --accept-flake-config --command tflint --chdir=bootstrap
+
+      # okfq exits 1 on conformance errors or dead links and 2 on a usage error; either fails this step.
+      - name: Check OKF bundle
+        run: |
+          nix develop .#ci --accept-flake-config --command okfq validate --bundle docs
+          nix develop .#ci --accept-flake-config --command okfq deadlinks --bundle docs
