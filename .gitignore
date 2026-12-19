@@ -9,3 +9,6 @@ result-*
 
 # macOS
 .DS_Store
+
+# Rust / cargo
+target/

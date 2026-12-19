@@ -17,6 +17,10 @@ tofu fmt -check -recursive bootstrap
 tflint --chdir=bootstrap
 okfq validate --bundle docs
 okfq deadlinks --bundle docs
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace
 ```
 
 `okfq` comes from the `sonesuke/okfq` flake input and is fetched from its release binary cache, which `flake.nix` declares under `nixConfig`. Allow the two settings that `nix develop` asks about (or pass `--accept-flake-config`) so `okfq` is downloaded instead of built from source.

@@ -23,9 +23,11 @@ jobs:
           source-tag: v3.24.5
 
       # Cache the Nix store (the `ci` devShell closure) so `nix develop .#ci` does not re-download it every run.
+      # The key covers flake.nix as well as flake.lock, so a change of the devShell packages (such as the Rust
+      # toolchain) saves a new cache instead of fetching the added packages on every run.
       - uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
 
       - name: Check Nix files
@@ -47,3 +49,11 @@ jobs:
         run: |
           nix develop .#ci --accept-flake-config --command okfq validate --bundle docs
           nix develop .#ci --accept-flake-config --command okfq deadlinks --bundle docs
+
+      # Each command runs under `run`'s default `bash -e`, so the step fails as soon as one exits non-zero.
+      - name: Check Rust sources
+        run: |
+          nix develop .#ci --accept-flake-config --command cargo fmt --all --check
+          nix develop .#ci --accept-flake-config --command cargo clippy --workspace --all-targets -- -D warnings
+          nix develop .#ci --accept-flake-config --command cargo test --workspace
+          nix develop .#ci --accept-flake-config --command cargo build --workspace

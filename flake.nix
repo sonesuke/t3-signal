@@ -34,6 +34,10 @@
             statix
             deadnix
             actionlint
+            rustc
+            cargo
+            clippy
+            rustfmt
           ];
           shellPackages = ciPackages ++ [ okfq.packages.${pkgs.stdenv.hostPlatform.system}.okfq ];
         in
