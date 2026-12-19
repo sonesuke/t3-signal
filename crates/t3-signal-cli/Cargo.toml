@@ -1,0 +1,16 @@
+[package]
+name = "t3-signal-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "t3-signal"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+t3-signal-core = { path = "../t3-signal-core" }

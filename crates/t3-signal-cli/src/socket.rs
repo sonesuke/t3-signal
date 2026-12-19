@@ -1,0 +1,68 @@
+//! One connection carries one line of JSON in each direction.
+
+use std::env;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::Duration;
+use t3_signal_core::{Request, Response, Subscriptions, respond};
+
+fn path() -> io::Result<PathBuf> {
+    if let Some(path) = env::var_os("T3_SIGNAL_SOCKET") {
+        return Ok(path.into());
+    }
+    env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".t3-signal.sock"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing HOME"))
+}
+
+fn configure(stream: &UnixStream) -> io::Result<()> {
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
+}
+
+fn receive(stream: &UnixStream) -> io::Result<String> {
+    // Bound allocations even when a peer never terminates its line.
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let mut line = String::new();
+    if BufReader::new(stream).take(LIMIT).read_line(&mut line)? as u64 == LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized message",
+        ));
+    }
+    Ok(line)
+}
+
+pub fn exchange(request: Request) -> io::Result<Response> {
+    let mut stream = UnixStream::connect(path()?)?;
+    configure(&stream)?;
+    writeln!(stream, "{}", request.to_json().map_err(io::Error::other)?)?;
+    Response::from_json(&receive(&stream)?).map_err(io::Error::other)
+}
+
+fn answer(mut stream: UnixStream, subscriptions: &mut Subscriptions) -> io::Result<()> {
+    configure(&stream)?;
+    let request = Request::from_json(&receive(&stream)?).map_err(io::Error::other)?;
+    let transition = respond(std::mem::take(subscriptions), request);
+    *subscriptions = transition.subscriptions;
+    writeln!(
+        stream,
+        "{}",
+        transition.response.to_json().map_err(io::Error::other)?
+    )
+}
+
+pub fn serve() -> io::Result<()> {
+    let listener = UnixListener::bind(path()?)?;
+    let mut subscriptions = Subscriptions::new();
+    for stream in listener.incoming() {
+        if answer(stream?, &mut subscriptions).is_err() {
+            // Reject only this connection. The daemon stays silent and keeps serving.
+            continue;
+        }
+    }
+    Ok(())
+}

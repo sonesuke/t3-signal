@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-signal-cli"
+version = "0.1.0"
+dependencies = [
+ "t3-signal-core",
+]
+
+[[package]]
 name = "t3-signal-core"
 version = "0.1.0"
 dependencies = [
