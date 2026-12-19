@@ -48,7 +48,7 @@ fn server(responses: Vec<(u16, u32, &str, &str)>) -> (Adapter, Paused, Requests)
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let time = Paused::default();
-    let adapter = Adapter::new("fake-pat", base, Box::new(time.clone())).unwrap();
+    let adapter = Adapter::new("github_pat_test", base, Box::new(time.clone())).unwrap();
     let clock = time.clone();
     let replies: Vec<_> = responses.into_iter().map(|(status, remaining, extra, body)| {
         format!("HTTP/1.1 {status} Test\r\nConnection: close\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: 1150\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
@@ -82,7 +82,7 @@ fn req_gh_07_every_request_has_the_pat_and_repository_path() {
         assert!(
             request
                 .to_ascii_lowercase()
-                .contains("\r\nauthorization: bearer fake-pat\r\n")
+                .contains("\r\nauthorization: bearer github_pat_test\r\n")
         );
     }
 }
@@ -193,4 +193,55 @@ fn invalid_targets_cannot_change_the_request_path() {
         assert!(matches!(adapter.poll(&target), Err(Error::Target)));
     }
     assert!(requests.collect().is_empty());
+}
+
+#[test]
+fn returning_target_starts_fresh_after_the_shared_rate_limit_expires() {
+    let later = EVENT.replace("42", "43");
+    let (mut adapter, _, requests) = server(vec![
+        (200, 0, "ETag: \"old\"\r\n", "[]"),
+        (200, 5, "ETag: \"fresh\"\r\n", EVENT),
+        (200, 5, "", &later),
+    ]);
+    // The target returns at 1120, while the credential is blocked through 1150.
+    let mut rounds = [
+        vec![target()],
+        vec![],
+        vec![target()],
+        vec![target()],
+        vec![target()],
+    ]
+    .into_iter();
+    let mut changes = Vec::new();
+    adapter.run(|| rounds.next(), |_, result| changes.push(result.unwrap()));
+    assert_eq!(
+        changes.iter().map(Vec::len).collect::<Vec<_>>(),
+        [0, 0, 0, 1]
+    );
+    assert_eq!(changes[3][0].summary, "PushEvent by octocat (event 43)");
+    let requests = requests.collect();
+    assert_eq!(requests[1].0, 1180);
+    assert!(!requests[1].1.to_ascii_lowercase().contains("if-none-match"));
+    assert!(
+        requests[2]
+            .1
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"fresh\"")
+    );
+}
+
+#[test]
+fn req_gh_07_rejects_other_token_types_and_empty_or_malformed_pats() {
+    for token in [
+        "",
+        "ghp_test",
+        "ghs_test",
+        "github_pat_",
+        "github_pat_bad token",
+    ] {
+        assert!(matches!(
+            Adapter::new(token, String::new(), Box::new(Paused::default())),
+            Err(Error::Token)
+        ));
+    }
 }

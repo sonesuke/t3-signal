@@ -1,5 +1,5 @@
 //! Serial REST polling. Use one adapter for all repositories sharing a credential.
-//! Each target keeps its own validator and event history for the life of the adapter.
+//! Each target keeps its own validator and event history while continuously watched.
 
 mod detection;
 #[cfg(test)]
@@ -82,13 +82,19 @@ impl Adapter {
     }
 
     fn new(token: &str, base: String, clock: Box<dyn Clock>) -> Result<Self, Error> {
-        if token.is_empty() || token.contains(char::is_whitespace) {
+        // GitHub verifies the credential and its repository permissions.
+        if !token.starts_with("github_pat_")
+            || token == "github_pat_"
+            || token.contains(char::is_whitespace)
+        {
             return Err(Error::Token);
         }
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
         authorization.set_sensitive(true);
-        // Use the CI toolchain's C compiler and keep the provider local to this client.
+        // rustls deprecated ring because it lacks post-quantum key exchange.
+        // This client accepts that limitation to build with the CI C compiler
+        // without the extra build dependencies of aws-lc-rs.
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let tls = ureq::tls::TlsConfig::builder()
@@ -112,6 +118,8 @@ impl Adapter {
     }
 
     /// Visit the current targets every minute until the caller returns None.
+    /// Supply the complete set of watched repositories each round. A target
+    /// absent for a round starts from a fresh baseline when it returns.
     /// A failed poll leaves the last valid snapshot intact for the next round.
     pub fn run(
         &mut self,
@@ -119,6 +127,7 @@ impl Adapter {
         mut report: impl FnMut(&Target, Result<Vec<Change>, Error>),
     ) {
         while let Some(round) = targets() {
+            self.repositories.retain(|target, _| round.contains(target));
             for target in round {
                 report(&target, self.poll(&target));
             }
