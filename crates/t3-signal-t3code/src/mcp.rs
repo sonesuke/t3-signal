@@ -12,6 +12,7 @@
 //! Every untrusted server response is parsed into named [`T3CodeError`] variants with zero panics
 //! and with any reflected bearer token redacted before formatting or returning errors.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -46,10 +47,22 @@ pub struct SendAck {
     pub delivery: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SessionState {
     initialized: bool,
     session_id: Option<String>,
+}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("initialized", &self.initialized)
+            .field(
+                "session_id",
+                &self.session_id.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Stateful MCP Streamable HTTP client targeting one T3 Code MCP server endpoint.
@@ -204,11 +217,11 @@ impl McpClient {
         }
         Ok(SendAck {
             thread_id: ack_thread,
-            message_id: payload.message_id,
-            run_id: payload.run_id,
-            task_id: payload.task_id,
-            status: payload.status,
-            delivery: payload.delivery,
+            message_id: self.bearer_token.redact(&payload.message_id),
+            run_id: self.bearer_token.redact(&payload.run_id),
+            task_id: payload.task_id.map(|t| self.bearer_token.redact(&t)),
+            status: self.bearer_token.redact(&payload.status),
+            delivery: self.bearer_token.redact(&payload.delivery),
         })
     }
 
@@ -235,6 +248,14 @@ impl McpClient {
     async fn invalidate_session(&self, expired: &Option<String>) {
         let mut guard = self.session.lock().await;
         if guard.session_id == *expired {
+            guard.initialized = false;
+            guard.session_id = None;
+        }
+    }
+
+    async fn invalidate_session_str(&self, expired: &str) {
+        let mut guard = self.session.lock().await;
+        if guard.session_id.as_deref() == Some(expired) {
             guard.initialized = false;
             guard.session_id = None;
         }
@@ -374,11 +395,17 @@ impl McpClient {
         let resp_headers = resp.headers().clone();
 
         if !status.is_success() {
+            // Per MCP Streamable HTTP, HTTP 404 signals session expiration regardless of body
+            // framing or size: invalidate the cached session immediately before any fallible body
+            // read so an oversized or truncated 404 body cannot keep a stale session alive.
+            if status == reqwest::StatusCode::NOT_FOUND
+                && let Some(sid) = session_id
+            {
+                self.invalidate_session_str(sid).await;
+            }
             let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
-            // Per MCP Streamable HTTP, HTTP 404 signals session expiration regardless of whether
-            // the body contains a JSON-RPC error envelope; preserve HttpStatus { status: 404 } so
-            // `call_tool` always invalidates the cached session. For other non-success codes (such
-            // as HTTP 400 with a JSON-RPC error object), surface the JSON-RPC error when present.
+            // Preserve HttpStatus { status: 404 } for 404 responses; for other non-success codes
+            // (such as HTTP 400 with a JSON-RPC error object), surface the JSON-RPC error.
             if status != reqwest::StatusCode::NOT_FOUND
                 && let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(&text)
                 && let Some(err) = rpc.error
@@ -616,7 +643,6 @@ async fn read_sse_rpc_response_bounded(
     let mut total_bytes = 0usize;
     let mut pending: Vec<u8> = Vec::new();
     let mut data_lines: Vec<String> = Vec::new();
-    let mut candidate: Option<JsonRpcResponse> = None;
 
     while let Some(chunk) = resp.chunk().await.map_err(T3CodeError::Transport)? {
         total_bytes = total_bytes.saturating_add(chunk.len());
@@ -635,9 +661,7 @@ async fn read_sse_rpc_response_bounded(
                 .unwrap_or(raw_line)
                 .strip_suffix('\r')
                 .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
-            if let Some(matched) =
-                process_sse_line(line, &mut data_lines, &mut candidate, expected_id)?
-            {
+            if let Some(matched) = process_sse_line(line, &mut data_lines, expected_id)? {
                 return Ok(matched);
             }
         }
@@ -648,26 +672,26 @@ async fn read_sse_rpc_response_bounded(
             detail: "SSE stream contained invalid UTF-8".to_string(),
         })?;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(matched) = process_sse_line(line, &mut data_lines, &mut candidate, expected_id)?
-        {
+        if let Some(matched) = process_sse_line(line, &mut data_lines, expected_id)? {
             return Ok(matched);
         }
     }
     if !data_lines.is_empty()
-        && let Some(matched) = process_sse_line("", &mut data_lines, &mut candidate, expected_id)?
+        && let Some(matched) = process_sse_line("", &mut data_lines, expected_id)?
     {
         return Ok(matched);
     }
 
-    candidate.ok_or_else(|| T3CodeError::Protocol {
-        detail: "SSE stream contained no JSON-RPC response message".to_string(),
+    Err(T3CodeError::Protocol {
+        detail: format!(
+            "SSE stream ended without a matching JSON-RPC response for id {expected_id}"
+        ),
     })
 }
 
 fn process_sse_line(
     line: &str,
     data_lines: &mut Vec<String>,
-    candidate: &mut Option<JsonRpcResponse>,
     expected_id: u64,
 ) -> Result<Option<JsonRpcResponse>, T3CodeError> {
     if line.is_empty() {
@@ -683,9 +707,6 @@ fn process_sse_line(
                 parsed.error.is_some() && parsed.id.as_ref().is_none_or(Value::is_null);
             if matches_id || is_idless_error {
                 return Ok(Some(parsed));
-            }
-            if candidate.is_none() {
-                *candidate = Some(parsed);
             }
         }
         return Ok(None);
@@ -704,21 +725,22 @@ fn extract_rpc_result(response: JsonRpcResponse, expected_id: u64) -> Result<Val
             detail: format!("unexpected jsonrpc version {version:?}"),
         });
     }
+    let matches_id = response.id.as_ref().and_then(Value::as_u64) == Some(expected_id);
+    let is_idless_error =
+        response.error.is_some() && response.id.as_ref().is_none_or(Value::is_null);
+    if !matches_id && !is_idless_error {
+        return Err(T3CodeError::Protocol {
+            detail: format!(
+                "mismatched JSON-RPC response id: expected {expected_id}, got {:?}",
+                response.id
+            ),
+        });
+    }
     if let Some(err) = response.error {
         return Err(T3CodeError::JsonRpc {
             code: err.code,
             message: err.message,
         });
-    }
-    match response.id.as_ref().and_then(Value::as_u64) {
-        Some(actual) if actual == expected_id => {}
-        other => {
-            return Err(T3CodeError::Protocol {
-                detail: format!(
-                    "mismatched JSON-RPC response id: expected {expected_id}, got {other:?}"
-                ),
-            });
-        }
     }
     response.result.ok_or_else(|| T3CodeError::Protocol {
         detail: "JSON-RPC response contained neither result nor error".to_string(),

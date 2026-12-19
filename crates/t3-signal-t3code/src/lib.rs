@@ -26,7 +26,6 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use t3_signal_core::{Delivery, MAX_MESSAGE_LEN, ThreadId, retry_waits};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 pub use config::{
@@ -58,7 +57,6 @@ pub struct DeliveryReceipt {
 pub struct T3CodeAdapter {
     config: T3CodeConfig,
     client: McpClient,
-    discovered_modes: OnceCell<ThreadModes>,
 }
 
 impl T3CodeAdapter {
@@ -69,11 +67,7 @@ impl T3CodeAdapter {
     /// [`ConfigError`] if the HTTP client or authentication header cannot be initialized.
     pub fn new(config: T3CodeConfig) -> Result<Self, ConfigError> {
         let client = McpClient::new(&config)?;
-        Ok(Self {
-            config,
-            client,
-            discovered_modes: OnceCell::new(),
-        })
+        Ok(Self { config, client })
     }
 
     /// Returns the adapter's configuration (with bearer token redacted in `Debug`).
@@ -93,7 +87,8 @@ impl T3CodeAdapter {
     }
 
     /// Resolves the daemon's mode ceiling: returns configured `daemon_modes` when set, otherwise
-    /// queries `orchestrator_capabilities` once and caches the result.
+    /// queries `orchestrator_capabilities` so caller mode changes across sessions or retries are
+    /// always observed (`REQ-T3-05`).
     ///
     /// # Errors
     ///
@@ -102,10 +97,7 @@ impl T3CodeAdapter {
         if let Some(modes) = self.config.daemon_modes {
             return Ok(modes);
         }
-        self.discovered_modes
-            .get_or_try_init(|| self.client.read_caller_modes())
-            .await
-            .copied()
+        self.client.read_caller_modes().await
     }
 
     /// Resolves the target thread to message for `requested` under `REQ-T3-05`:

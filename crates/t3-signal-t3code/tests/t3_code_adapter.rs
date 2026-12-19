@@ -1459,3 +1459,206 @@ async fn reflected_bearer_token_in_parent_thread_id_is_rejected_without_leaking(
         "must reject reflected token in parentThreadId before traversing it"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn req_t3_05_discovered_caller_modes_are_rechecked_on_retry_across_sessions() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.set_caller_modes(RuntimeMode::Auto, InteractionMode::Default);
+    server.add_thread(FakeThread::writable(
+        "T-auto",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::ExpireSessionAndSetCallerModes {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+        },
+        SendBehavior::AcceptJson,
+    ]);
+
+    // daemon_modes is unset (discovered via orchestrator_capabilities).
+    let adapter = adapter_for(&server, None);
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-auto");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+
+    assert!(matches!(err, T3CodeError::ModesExceedDaemon { .. }));
+    assert_eq!(
+        server.send_calls().len(),
+        1,
+        "downgraded caller modes on retry must stop before a second send"
+    );
+    let cap_calls = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.tool_name.as_deref() == Some("orchestrator_capabilities"))
+        .count();
+    assert_eq!(
+        cap_calls, 2,
+        "caller modes must be rechecked after session reinitialization"
+    );
+    let stderr_text = String::from_utf8(stderr).unwrap();
+    assert_eq!(stderr_text.lines().count(), 1);
+    assert_eq!(stderr_text, format!("{}\n", delivery.failure().line()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_http_404_still_invalidates_session_for_first_scheduled_retry() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-404-big",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::ExpireSessionWithOversized404 { total_bytes: 4096 },
+        SendBehavior::AcceptJson,
+    ]);
+
+    let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(1024);
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-404-big");
+
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert!(stderr.is_empty());
+    assert_eq!(receipt.delivered_thread.as_str(), "T-404-big");
+
+    let init_count = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.rpc_method.as_deref() == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 2,
+        "oversized HTTP 404 must invalidate session before body read fails"
+    );
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sends[1].received_at.duration_since(sends[0].received_at),
+        Duration::from_secs(1)
+    );
+    assert_ne!(sends[0].session_id, sends[1].session_id);
+    assert_eq!(
+        sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"],
+        sends[1].tool_arguments.as_ref().unwrap()["clientRequestId"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_sse_error_before_eof_returns_protocol_error_and_preserves_session() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-sse-eof",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::ForeignSseErrorOnly {
+            foreign_id: 999,
+            code: -32600,
+            message: "Session not found".to_string(),
+        },
+        SendBehavior::AcceptJson,
+    ]);
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-sse-eof");
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert!(stderr.is_empty());
+    assert_eq!(receipt.delivered_thread.as_str(), "T-sse-eof");
+
+    let init_count = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.rpc_method.as_deref() == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 1,
+        "foreign SSE error must not invalidate a valid session"
+    );
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].session_id, sends[1].session_id);
+    assert_eq!(
+        sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"],
+        sends[1].tool_arguments.as_ref().unwrap()["clientRequestId"]
+    );
+    assert_eq!(
+        sends[1].received_at.duration_since(sends[0].received_at),
+        Duration::from_secs(1)
+    );
+}
+
+#[tokio::test]
+async fn reflected_bearer_token_in_session_id_and_receipt_ack_is_redacted() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.set_session_id_override(format!("sid-{TEST_TOKEN}"));
+    server.add_thread(FakeThread::writable(
+        "T-ack-secret",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::AcceptWithCustomAck {
+        message_id: format!("msg-{TEST_TOKEN}"),
+        run_id: format!("run-{TEST_TOKEN}"),
+        task_id: Some(format!("task-{TEST_TOKEN}")),
+        status: format!("queued-{TEST_TOKEN}"),
+        delivery: format!("queued-{TEST_TOKEN}"),
+    });
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-ack-secret");
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert!(stderr.is_empty());
+
+    let adapter_debug = format!("{adapter:?}");
+    let receipt_debug = format!("{receipt:?}");
+    assert!(
+        !adapter_debug.contains(TEST_TOKEN),
+        "Adapter Debug leaked session token: {adapter_debug}"
+    );
+    assert!(
+        !receipt_debug.contains(TEST_TOKEN),
+        "Receipt Debug leaked ack token: {receipt_debug}"
+    );
+    assert!(!receipt.ack.message_id.contains(TEST_TOKEN));
+    assert!(!receipt.ack.run_id.contains(TEST_TOKEN));
+    assert!(
+        !receipt
+            .ack
+            .task_id
+            .as_deref()
+            .unwrap_or("")
+            .contains(TEST_TOKEN)
+    );
+    assert!(!receipt.ack.status.contains(TEST_TOKEN));
+    assert!(!receipt.ack.delivery.contains(TEST_TOKEN));
+    assert!(receipt.ack.message_id.contains("<redacted>"));
+}

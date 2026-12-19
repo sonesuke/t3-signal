@@ -115,6 +115,29 @@ pub enum SendBehavior {
         code: i64,
         message: String,
     },
+    /// Invalidates the active session, lowers caller modes, and returns HTTP 404.
+    ExpireSessionAndSetCallerModes {
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+    },
+    /// Invalidates the active session and streams an oversized chunked HTTP 404 JSON-RPC body.
+    ExpireSessionWithOversized404 {
+        total_bytes: usize,
+    },
+    /// Sends an SSE stream containing only an error for `foreign_id` followed by EOF (session stays valid).
+    ForeignSseErrorOnly {
+        foreign_id: u64,
+        code: i64,
+        message: String,
+    },
+    /// Sends a successful acknowledgement with custom server-supplied ack fields.
+    AcceptWithCustomAck {
+        message_id: String,
+        run_id: String,
+        task_id: Option<String>,
+        status: String,
+        delivery: String,
+    },
 }
 
 /// One HTTP request observed by the fake MCP server.
@@ -134,6 +157,7 @@ pub struct RecordedRequest {
 struct ServerState {
     expected_token: String,
     unauthorized_body: String,
+    session_id_override: Option<String>,
     session_counter: u64,
     active_session: Option<String>,
     require_session: bool,
@@ -172,6 +196,7 @@ impl FakeMcpServer {
         let state = Arc::new(Mutex::new(ServerState {
             expected_token: expected_token.into(),
             unauthorized_body: r#"{"error":"unauthorized"}"#.to_string(),
+            session_id_override: None,
             session_counter: 0,
             active_session: None,
             require_session: true,
@@ -215,6 +240,10 @@ impl FakeMcpServer {
 
     pub fn set_unauthorized_body(&self, body: impl Into<String>) {
         self.state.lock().unwrap().unauthorized_body = body.into();
+    }
+
+    pub fn set_session_id_override(&self, session_id: impl Into<String>) {
+        self.state.lock().unwrap().session_id_override = Some(session_id.into());
     }
 
     pub fn set_initialized_behavior(&self, behavior: InitializedBehavior) {
@@ -430,7 +459,10 @@ fn dispatch_request(
     match rpc_method.as_deref() {
         Some("initialize") => {
             guard.session_counter += 1;
-            let sid = format!("session-{}", guard.session_counter);
+            let sid = guard
+                .session_id_override
+                .clone()
+                .unwrap_or_else(|| format!("session-{}", guard.session_counter));
             guard.active_session = Some(sid.clone());
             let body = json!({
                 "jsonrpc": "2.0",
@@ -743,6 +775,72 @@ fn dispatch_request(
                             DispatchAction::SingleResponse(http_redirect_response(
                                 status, &location,
                             ))
+                        }
+                        SendBehavior::ExpireSessionAndSetCallerModes {
+                            runtime_mode,
+                            interaction_mode,
+                        } => {
+                            guard.active_session = Some("expired-replaced".to_string());
+                            guard.caller_modes = (runtime_mode, interaction_mode);
+                            DispatchAction::SingleResponse(http_response(
+                                404,
+                                "text/plain",
+                                None,
+                                "session expired",
+                            ))
+                        }
+                        SendBehavior::ExpireSessionWithOversized404 { total_bytes } => {
+                            guard.active_session = Some("expired-replaced".to_string());
+                            let padding = "x".repeat(total_bytes);
+                            let body = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32001, "message": format!("Session not found: {padding}") }
+                            })
+                            .to_string();
+                            DispatchAction::StreamChunked {
+                                status: 404,
+                                content_type: "application/json".to_string(),
+                                chunks: body.into_bytes().chunks(512).map(|c| c.to_vec()).collect(),
+                                keep_open: false,
+                            }
+                        }
+                        SendBehavior::ForeignSseErrorOnly {
+                            foreign_id,
+                            code,
+                            message,
+                        } => {
+                            let foreign_err = json!({
+                                "jsonrpc": "2.0",
+                                "id": foreign_id,
+                                "error": { "code": code, "message": message }
+                            })
+                            .to_string();
+                            let sse = format!("event: message\ndata: {foreign_err}\n\n");
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "text/event-stream",
+                                None,
+                                &sse,
+                            ))
+                        }
+                        SendBehavior::AcceptWithCustomAck {
+                            message_id,
+                            run_id,
+                            task_id,
+                            status,
+                            delivery,
+                        } => {
+                            let custom_ack = json!({
+                                "threadId": tid,
+                                "messageId": message_id,
+                                "runId": run_id,
+                                "taskId": task_id,
+                                "status": status,
+                                "delivery": delivery,
+                            })
+                            .to_string();
+                            DispatchAction::SingleResponse(tool_ok_json(id, &custom_ack))
                         }
                     }
                 }
