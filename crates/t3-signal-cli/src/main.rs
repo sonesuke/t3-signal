@@ -1,3 +1,5 @@
+mod daemon;
+mod endpoints;
 mod socket;
 
 use std::env;
@@ -105,14 +107,14 @@ fn run() -> io::Result<ExitCode> {
             Ok(response) => emit(response),
             Err(_) => error("daemon unreachable"),
         },
-        Ok(Command::Daemon) => match socket::serve() {
-            Ok(()) => Ok(ExitCode::SUCCESS),
-            Err(_) => error("cannot serve daemon socket"),
-        },
+        Ok(Command::Daemon) => {
+            daemon::serve()?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     match run() {
         Ok(status) => status,
         Err(_) => ExitStatus::Error.code().into(),

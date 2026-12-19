@@ -1174,7 +1174,23 @@ dependencies = [
 name = "t3-signal-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "rand 0.8.8",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
  "t3-signal-core",
+ "t3-signal-github",
+ "t3-signal-sns",
+ "t3-signal-t3code",
+ "t3-signal-teams",
+ "thiserror",
+ "tokio",
+ "ureq",
+ "x509-cert",
 ]
 
 [[package]]
