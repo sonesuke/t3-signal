@@ -22,7 +22,7 @@ use axum::routing::any;
 use http_body_util::BodyExt as _;
 use t3_signal_core::{Change, Subscriptions, Target, UtcTimestamp};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio::time::timeout;
 
 use crate::client::{ReqwestSnsClient, SnsHttpClient};
@@ -183,7 +183,42 @@ struct AppState {
     clock: Arc<dyn Clock>,
     cert_cache: Mutex<CertCache>,
     sns_state: Mutex<SnsState>,
+    /// `MessageId`s whose delivery is currently reserving channel capacity. Concurrent copies
+    /// wait on [`AppState::in_flight_done`] instead of competing for a second channel slot.
+    in_flight: std::sync::Mutex<BTreeSet<String>>,
+    in_flight_done: Notify,
     change_tx: mpsc::Sender<Change>,
+}
+
+/// Exclusive claim on delivering one `MessageId`; released on drop (success, error, or
+/// cancellation) so waiting copies either observe the acceptance or take over.
+struct InFlightClaim {
+    state: Arc<AppState>,
+    message_id: String,
+}
+
+impl InFlightClaim {
+    fn try_claim(state: &Arc<AppState>, message_id: &str) -> Option<Self> {
+        let mut set = state
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.insert(message_id.to_string()).then(|| Self {
+            state: Arc::clone(state),
+            message_id: message_id.to_string(),
+        })
+    }
+}
+
+impl Drop for InFlightClaim {
+    fn drop(&mut self) {
+        self.state
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.message_id);
+        self.state.in_flight_done.notify_waiters();
+    }
 }
 
 /// Bound HTTP server for the AWS SNS I/O adapter.
@@ -262,7 +297,6 @@ impl SnsServer {
         let local_addr = listener
             .local_addr()
             .map_err(|source| ConfigError::BindFailed { addr, source })?;
-        let max_remembered = config.max_remembered_message_ids();
         let cert_cache_cap = config.cert_cache_capacity();
         let app_state = Arc::new(AppState {
             config,
@@ -270,7 +304,9 @@ impl SnsServer {
             http_client,
             clock,
             cert_cache: Mutex::new(CertCache::new(cert_cache_cap)),
-            sns_state: Mutex::new(SnsState::with_max_remembered_message_ids(max_remembered)),
+            sns_state: Mutex::new(SnsState::new()),
+            in_flight: std::sync::Mutex::new(BTreeSet::new()),
+            in_flight_done: Notify::new(),
             change_tx,
         });
         let router = Router::new()
@@ -375,21 +411,33 @@ async fn process_request(state: Arc<AppState>, request: Request<Body>) -> Result
             Ok(())
         }
         SnsMessage::Notification(notification) => {
-            // Pre-check deduplication before reserving channel capacity so duplicate retries do
-            // not wait on a full channel. A verified Notification from Amazon SNS is itself proof
-            // that the subscription is confirmed (REQ-SNS-03), so restarts and out-of-band
-            // confirmations are never locked out.
-            let precheck = state.sns_state.lock().await.check_notification(
-                &notification,
-                &subscribed_topics,
-                now,
-            )?;
-            if matches!(precheck, NotificationOutcome::Duplicate { .. }) {
-                return Ok(());
-            }
+            // Claim the MessageId before reserving channel capacity. A copy that finds the ID
+            // already accepted answers success at once; a copy that finds it in flight waits for
+            // that delivery to finish (accepted -> duplicate, failed or cancelled -> take over),
+            // so duplicates never need a second free channel slot. A verified Notification from
+            // Amazon SNS is itself proof that the subscription is confirmed (REQ-SNS-03).
+            let _claim = loop {
+                let notified = state.in_flight_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let sns_state = state.sns_state.lock().await;
+                    let precheck =
+                        sns_state.check_notification(&notification, &subscribed_topics, now)?;
+                    if matches!(precheck, NotificationOutcome::Duplicate { .. }) {
+                        return Ok(());
+                    }
+                    if let Some(claim) = InFlightClaim::try_claim(&state, &notification.message_id)
+                    {
+                        break claim;
+                    }
+                }
+                notified.await;
+            };
 
-            // Reserve capacity without holding the state lock; cancellation here leaves state
-            // untouched, and `permit.send` below is synchronous and infallible.
+            // Reserve capacity without holding the state lock; cancellation here drops the claim
+            // and leaves accepted state untouched, and `permit.send` below is synchronous and
+            // infallible.
             let permit = state
                 .change_tx
                 .reserve()
