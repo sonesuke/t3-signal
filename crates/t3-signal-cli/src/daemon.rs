@@ -82,6 +82,10 @@ impl Poll {
             self.needs_baseline = false;
             return;
         }
+        self.send(batch, changes);
+    }
+
+    fn send(&self, batch: Vec<Change>, changes: &mpsc::Sender<Polled>) {
         for change in batch {
             if changes.blocking_send((change, self.watch.clone())).is_err() {
                 return;
@@ -152,7 +156,13 @@ fn poll_teams(Current(mut current): Current, changes: mpsc::Sender<Polled>, conf
         let wait = match next {
             Some((target, poll)) if poll.next <= Instant::now() => {
                 for outcome in adapter.poll(std::slice::from_ref(target)) {
-                    poll.report(outcome.result, &changes);
+                    match outcome.result {
+                        // A new watch may still be reading the previous watch's cursor.
+                        Err(_) if !poll.needs_baseline => {
+                            poll.send(outcome.changes_before_failed_restart, &changes);
+                        }
+                        result => poll.report(result, &changes),
+                    }
                 }
                 poll.next = Instant::now() + interval;
                 continue;

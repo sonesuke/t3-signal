@@ -27,7 +27,8 @@
 //!
 //! The time and the waits go through [`Clock`], so that a test can pass paused time. The
 //! failures of a round are values of [`AdapterError`]: one target failing does not stop the
-//! others, and a failed target is read again in the next round from the delta link it kept.
+//! others. A failed restart leaves no link to retry, so its outcome also carries the changes
+//! detected before the expired link.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -277,8 +278,11 @@ pub struct Outcome {
     /// The target that was read.
     pub target: Target,
     /// The changes read for the target (none during its first synchronization), or the failure
-    /// that ended the round; the kept delta link is then as it was.
+    /// that ended the round. Only a 410 invalidates the kept link on failure.
     pub result: Result<Vec<Change>, AdapterError>,
+    /// Deliver these changes even on failure. Only a failed restart can leave changes
+    /// that the next round cannot reread from the kept link.
+    pub changes_before_failed_restart: Vec<Change>,
 }
 
 impl Adapter {
@@ -313,10 +317,7 @@ impl Adapter {
     pub fn poll(&mut self, targets: &[Target]) -> Vec<Outcome> {
         targets
             .iter()
-            .map(|target| Outcome {
-                target: target.clone(),
-                result: self.poll_kept(target),
-            })
+            .map(|target| self.poll_kept(target))
             .collect()
     }
 
@@ -340,14 +341,26 @@ impl Adapter {
     }
 
     /// One round for `target` with its kept state.
-    fn poll_kept(&mut self, target: &Target) -> Result<Vec<Change>, AdapterError> {
+    fn poll_kept(&mut self, target: &Target) -> Outcome {
         let mut state = self.states.remove(target).unwrap_or_default();
-        let result = self.poll_target(target, &mut state);
+        let mut changes = Vec::new();
+        let result = self.poll_target(target, &mut state, &mut changes);
+        // With a valid cursor the next poll retries the same pages. After a 410
+        // it builds a silent baseline instead, so these changes must go out now.
+        let changes_before_failed_restart = if result.is_err() && state.is_initial() {
+            std::mem::take(&mut changes)
+        } else {
+            Vec::new()
+        };
         self.states.insert(target.clone(), state);
-        result
+        Outcome {
+            target: target.clone(),
+            result: result.map(|()| changes),
+            changes_before_failed_restart,
+        }
     }
 
-    /// One round for `target`: reads pages until one carries `@odata.deltaLink` and returns the
+    /// One round for `target`: reads pages until one carries `@odata.deltaLink` and collects the
     /// changes read. The messages read before a restart are kept, since they are changes the
     /// kept delta link had not covered; the pages of the restart are a first synchronization and
     /// report none.
@@ -355,12 +368,12 @@ impl Adapter {
         &mut self,
         target: &Target,
         state: &mut DeltaState,
-    ) -> Result<Vec<Change>, AdapterError> {
+        changes: &mut Vec<Change>,
+    ) -> Result<(), AdapterError> {
         let channel = ChannelTarget::parse(target.as_str())?;
         let initial = channel.initial_delta_url(&self.config.graph_base_url);
         let mut url = state.start_url(&initial).to_string();
         let mut restarted = false;
-        let mut changes = Vec::new();
         let mut pages = 0usize;
         loop {
             if pages >= self.config.max_pages_per_round {
@@ -399,7 +412,7 @@ impl Adapter {
                         Next::More(next) => url = next,
                         Next::Complete(delta) => {
                             *state = DeltaState::with_delta_link(delta);
-                            return Ok(changes);
+                            return Ok(());
                         }
                     }
                 }
