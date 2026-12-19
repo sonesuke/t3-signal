@@ -1,12 +1,18 @@
-# TODO: replace the placeholder description and topics before the first push; keep the description
-# identical to the first description sentence of README.md.
 resource "github_repository" "t3_signal" {
   name         = "t3-signal"
   visibility   = "public"
-  description  = "t3-signal"
+  description  = "t3-signal — daemon that watches GitHub, AWS SNS, and Microsoft Teams and notifies T3 Code threads in a fixed format when a change occurs"
   homepage_url = "https://github.com/sonesuke/t3-signal/releases"
 
-  topics = []
+  topics = [
+    "t3-code",
+    "daemon",
+    "rust",
+    "github",
+    "aws-sns",
+    "microsoft-teams",
+    "notifications",
+  ]
 
   has_issues      = true
   has_projects    = false

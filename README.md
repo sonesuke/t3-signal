@@ -1,6 +1,6 @@
 # t3-signal
 
-t3-signal
+t3-signal — daemon that watches GitHub, AWS SNS, and Microsoft Teams and notifies T3 Code threads in a fixed format when a change occurs
 
 ## Development
 
