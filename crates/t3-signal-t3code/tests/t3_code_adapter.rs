@@ -1885,3 +1885,195 @@ async fn http_400_with_foreign_json_rpc_id_preserves_valid_session() {
         Duration::from_secs(1)
     );
 }
+
+#[tokio::test]
+async fn sse_ignores_server_request_with_same_id_before_matching_response() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-sse-ping",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::AcceptSseWithSameIdPingKeepOpen);
+
+    let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_millis(50))
+        .with_request_timeout(Some(Duration::from_millis(500)));
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-sse-ping");
+
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert_eq!(receipt.delivered_thread.as_str(), "T-sse-ping");
+    assert!(stderr.is_empty());
+    assert_eq!(
+        server.send_calls().len(),
+        1,
+        "server ping sharing the same numeric id must not be treated as the tool response"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_cr_and_split_crlf_delimiters_complete_at_budget_and_eof_without_blank_line_fails() {
+    let max_bytes = 1024usize;
+
+    // 1) `data: <matching ack>\r\r` ending at exact byte 1024 followed by `: more\n` in same chunk.
+    let server_cr = FakeMcpServer::start(TEST_TOKEN).await;
+    server_cr.add_thread(FakeThread::writable(
+        "T-sse-cr",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server_cr.set_default_send(SendBehavior::AcceptSseCrCrAtExactBudget {
+        exact_event_end_bytes: max_bytes,
+    });
+    let cfg_cr = T3CodeConfig::new(&server_cr.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter_cr = T3CodeAdapter::new(cfg_cr).unwrap();
+    let (_subs, d_cr) = make_delivery(Source::Github, "owner/repo", "T-sse-cr");
+    let mut stderr_cr = Vec::new();
+    let r_cr = adapter_cr.deliver(&d_cr, &mut stderr_cr).await.unwrap();
+    assert_eq!(r_cr.delivered_thread.as_str(), "T-sse-cr");
+    assert!(stderr_cr.is_empty());
+    assert_eq!(server_cr.send_calls().len(), 1);
+
+    // 2) Multi-line event with `\r\n` split across chunk boundaries + trailing bytes past budget.
+    let server_split = FakeMcpServer::start(TEST_TOKEN).await;
+    server_split.add_thread(FakeThread::writable(
+        "T-sse-split",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server_split.set_default_send(SendBehavior::AcceptSseSplitCrlfWithTrailing {
+        trailing_bytes: 1200,
+    });
+    let cfg_split = T3CodeConfig::new(&server_split.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter_split = T3CodeAdapter::new(cfg_split).unwrap();
+    let (_subs, d_split) = make_delivery(Source::Github, "owner/repo", "T-sse-split");
+    let mut stderr_split = Vec::new();
+    let r_split = adapter_split
+        .deliver(&d_split, &mut stderr_split)
+        .await
+        .unwrap();
+    assert_eq!(r_split.delivered_thread.as_str(), "T-sse-split");
+    assert!(stderr_split.is_empty());
+    assert_eq!(server_split.send_calls().len(), 1);
+
+    // 3) `data: <matching ack>\n` (and `\r\n` / `\r`) followed by EOF without a blank line must fail.
+    for line_ending in ["\n", "\r\n", "\r", ""] {
+        let server_eof = FakeMcpServer::start(TEST_TOKEN).await;
+        server_eof.add_thread(FakeThread::writable(
+            "T-sse-eof-incomplete",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ));
+        server_eof.set_default_send(SendBehavior::SseIncompleteEventEof {
+            line_ending: line_ending.to_string(),
+        });
+        let adapter_eof = adapter_for(
+            &server_eof,
+            Some(ThreadModes::new(
+                RuntimeMode::Auto,
+                InteractionMode::Default,
+            )),
+        );
+        let (_subs, d_eof) = make_delivery(Source::Github, "owner/repo", "T-sse-eof-incomplete");
+        let mut stderr_eof = Vec::new();
+        let err = adapter_eof
+            .deliver(&d_eof, &mut stderr_eof)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, T3CodeError::Protocol { .. }),
+            "line_ending {line_ending:?}: expected Protocol error, got {err:?}"
+        );
+        assert_eq!(server_eof.send_calls().len(), 1 + RETRY_COUNT);
+        assert_eq!(
+            String::from_utf8(stderr_eof).unwrap(),
+            format!("{}\n", d_eof.failure().line())
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_initialize_validates_protocol_version_and_forwards_header() {
+    for negotiated in ["2025-06-18", "2025-03-26"] {
+        let server = FakeMcpServer::start(TEST_TOKEN).await;
+        server.set_negotiated_protocol_version(negotiated);
+        server.add_thread(FakeThread::writable(
+            "T-proto",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ));
+
+        let adapter = adapter_for(
+            &server,
+            Some(ThreadModes::new(
+                RuntimeMode::Auto,
+                InteractionMode::Default,
+            )),
+        );
+        let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-proto");
+        let mut stderr = Vec::new();
+        adapter.deliver(&delivery, &mut stderr).await.unwrap();
+        assert!(stderr.is_empty());
+
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 4);
+        // initialize does not carry MCP-Protocol-Version before negotiation.
+        assert_eq!(requests[0].rpc_method.as_deref(), Some("initialize"));
+        assert_eq!(requests[0].protocol_version, None);
+        // notifications/initialized, t3_thread_read, and t3_thread_send all forward the negotiated version.
+        for req in &requests[1..] {
+            assert_eq!(
+                req.protocol_version.as_deref(),
+                Some(negotiated),
+                "method {:?} missing MCP-Protocol-Version={negotiated}",
+                req.rpc_method
+            );
+        }
+    }
+
+    // Unsupported protocolVersion returned by initialize is rejected as Protocol error with 0 sends.
+    let bad_server = FakeMcpServer::start(TEST_TOKEN).await;
+    bad_server.set_negotiated_protocol_version("1999-01-01");
+    let bad_adapter = adapter_for(
+        &bad_server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-proto");
+    let mut bad_stderr = Vec::new();
+    let err = bad_adapter
+        .deliver(&delivery, &mut bad_stderr)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, T3CodeError::Protocol { .. }));
+    assert_eq!(bad_server.send_calls().len(), 0);
+    assert_eq!(
+        String::from_utf8(bad_stderr).unwrap(),
+        format!("{}\n", delivery.failure().line())
+    );
+}

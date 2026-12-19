@@ -146,6 +146,22 @@ pub enum SendBehavior {
         code: i64,
         message: String,
     },
+    /// Sends an SSE stream containing a server-initiated `ping` request with the exact same
+    /// numeric `id` followed by the valid matching acknowledgement, keeping the stream open.
+    AcceptSseWithSameIdPingKeepOpen,
+    /// Sends an SSE stream with `data: <ack>\r\r` padded to end at `exact_event_end_bytes`,
+    /// followed by `: more\n` in the same chunk.
+    AcceptSseCrCrAtExactBudget {
+        exact_event_end_bytes: usize,
+    },
+    /// Sends a multi-line SSE event with `\r\n` split across chunk boundaries plus trailing bytes.
+    AcceptSseSplitCrlfWithTrailing {
+        trailing_bytes: usize,
+    },
+    /// Sends `data: <matching ack><line_ending>` followed immediately by EOF (no blank line).
+    SseIncompleteEventEof {
+        line_ending: String,
+    },
     /// Sends a successful acknowledgement with custom server-supplied ack fields.
     AcceptWithCustomAck {
         message_id: String,
@@ -164,6 +180,7 @@ pub struct RecordedRequest {
     pub path: String,
     pub authorization: Option<String>,
     pub session_id: Option<String>,
+    pub protocol_version: Option<String>,
     pub rpc_method: Option<String>,
     pub tool_name: Option<String>,
     pub tool_arguments: Option<Value>,
@@ -174,6 +191,7 @@ struct ServerState {
     expected_token: String,
     unauthorized_body: String,
     session_id_override: Option<String>,
+    negotiated_protocol_version: String,
     session_counter: u64,
     active_session: Option<String>,
     require_session: bool,
@@ -219,6 +237,7 @@ impl FakeMcpServer {
             expected_token: expected_token.into(),
             unauthorized_body: r#"{"error":"unauthorized"}"#.to_string(),
             session_id_override: None,
+            negotiated_protocol_version: "2025-06-18".to_string(),
             session_counter: 0,
             active_session: None,
             require_session: true,
@@ -267,6 +286,10 @@ impl FakeMcpServer {
 
     pub fn set_session_id_override(&self, session_id: impl Into<String>) {
         self.state.lock().unwrap().session_id_override = Some(session_id.into());
+    }
+
+    pub fn set_negotiated_protocol_version(&self, version: impl Into<String>) {
+        self.state.lock().unwrap().negotiated_protocol_version = version.into();
     }
 
     /// Pauses the next `t3_thread_read` reply for `thread_id`: notifies `entered` once the read
@@ -460,6 +483,7 @@ fn dispatch_request(
 ) -> DispatchAction {
     let authorization = req.headers.get("authorization").cloned();
     let session_id = req.headers.get("mcp-session-id").cloned();
+    let protocol_version = req.headers.get("mcp-protocol-version").cloned();
     let body_json: Option<Value> = serde_json::from_slice(&req.body).ok();
     let rpc_method = body_json
         .as_ref()
@@ -486,6 +510,7 @@ fn dispatch_request(
         path: req.path.clone(),
         authorization: authorization.clone(),
         session_id: session_id.clone(),
+        protocol_version,
         rpc_method: rpc_method.clone(),
         tool_name: tool_name.clone(),
         tool_arguments: tool_arguments.clone(),
@@ -512,7 +537,7 @@ fn dispatch_request(
                 "jsonrpc": "2.0",
                 "id": rpc_id.unwrap_or(json!(1)),
                 "result": {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": guard.negotiated_protocol_version,
                     "capabilities": { "tools": { "listChanged": true } },
                     "serverInfo": { "name": "T3 Code Fake", "version": "0.1.0" }
                 }
@@ -964,6 +989,97 @@ fn dispatch_request(
                                 "application/json",
                                 None,
                                 &body,
+                            ))
+                        }
+                        SendBehavior::AcceptSseWithSameIdPingKeepOpen => {
+                            let ping = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "ping"
+                            })
+                            .to_string();
+                            let matching = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let sse = format!(
+                                "event: message\ndata: {ping}\n\nevent: message\ndata: {matching}\n\n"
+                            );
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![sse.into_bytes()],
+                                keep_open: true,
+                            }
+                        }
+                        SendBehavior::AcceptSseCrCrAtExactBudget {
+                            exact_event_end_bytes,
+                        } => {
+                            let matching = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let event = format!("data: {matching}\r\r");
+                            let pad_needed = exact_event_end_bytes.saturating_sub(event.len());
+                            let prefix = if pad_needed >= 3 {
+                                format!(": {}\r", "p".repeat(pad_needed - 3))
+                            } else {
+                                String::new()
+                            };
+                            let combined = format!("{prefix}{event}: more trailing bytes\n");
+                            assert_eq!(prefix.len() + event.len(), exact_event_end_bytes);
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![combined.into_bytes()],
+                                keep_open: false,
+                            }
+                        }
+                        SendBehavior::AcceptSseSplitCrlfWithTrailing { trailing_bytes } => {
+                            let line1 = format!(r#"{{"jsonrpc":"2.0","id":{id},"#);
+                            let line2 = format!(
+                                r#""result":{{"content":[{{"type":"text","text":{}}}]}}}}"#,
+                                serde_json::to_string(&ack_text).unwrap()
+                            );
+                            let trailing = format!(": {}\n", "z".repeat(trailing_bytes));
+                            // Split `\r\n` right across chunk boundaries:
+                            // Chunk 1 ends with `\r`, Chunk 2 starts with `\n` and ends with `\r`,
+                            // Chunk 3 starts with `\n\r`, Chunk 4 starts with `\n` + trailing bytes.
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![
+                                    format!("data: {line1}\r").into_bytes(),
+                                    format!("\ndata: {line2}\r").into_bytes(),
+                                    b"\n\r".to_vec(),
+                                    format!("\n{trailing}").into_bytes(),
+                                ],
+                                keep_open: false,
+                            }
+                        }
+                        SendBehavior::SseIncompleteEventEof { line_ending } => {
+                            let matching = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let sse = format!("data: {matching}{line_ending}");
+                            DispatchAction::SingleResponse(http_response(
+                                200,
+                                "text/event-stream",
+                                None,
+                                &sse,
                             ))
                         }
                     }
