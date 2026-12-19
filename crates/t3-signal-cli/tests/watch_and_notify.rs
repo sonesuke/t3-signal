@@ -93,6 +93,8 @@ impl Fixture {
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             // Keep the harness startup banner identical even on one-core hosts.
             cmd.env("RUST_TEST_THREADS", "2")
+                // Equivalent to --nocapture without passing a libtest flag to cli::main.
+                .env("RUST_TEST_NOCAPTURE", "1")
                 .env("T3_SIGNAL_TEST_GITHUB", &github.base_url)
                 .env("T3_SIGNAL_TEST_GRAPH", &graph.base_url)
                 .env("T3_SIGNAL_TEST_SNS", &certificates.base_url)
@@ -246,6 +248,77 @@ async fn req_watch_02() {
     // Without Teams credentials there was no connection to Entra or Graph.
     assert_eq!(f.github.requests().len(), 1);
     assert!(f.mcp.send_calls().is_empty());
+    f.finish("");
+}
+
+#[tokio::test]
+async fn req_watch_02_returning_targets_skip_gap_even_after_a_failed_baseline() {
+    let f = Fixture::start(false).await;
+    let channel = teams::target();
+    let page = |id: &str| {
+        ok(json!({
+            "@odata.deltaLink": f.graph.delta_url(id),
+            "value": [{"id": id, "body": {"content": id}}]
+        })
+        .to_string())
+    };
+    let event = |id: &str| {
+        ok(json!([{"id": id, "type": "PushEvent", "actor": {"login": "octocat"}}]).to_string())
+    };
+    f.github.push_all([ok("[]")]);
+    f.graph
+        .push_all([teams::token("token", 3600), page("initial")]);
+    let targets = [
+        ("github", "owner/repo"),
+        ("microsoft-teams", channel.as_str()),
+    ];
+    for (source, target) in targets {
+        f.command(&["subscribe", source, target, "a"]);
+    }
+    until(|| !f.github.requests().is_empty() && !f.graph.graph_requests().is_empty()).await;
+    for (source, target) in targets {
+        f.command(&["unsubscribe", source, target, "a"]);
+    }
+
+    let failed = teams::with_status(500, &[], "unavailable");
+    f.github
+        .push_all([failed.clone(), event("gap"), event("later")]);
+    f.graph.push_all([failed, page("gap"), page("later")]);
+    for (source, target) in targets {
+        f.command(&["subscribe", source, target, "b"]);
+    }
+    until(|| f.github.requests().len() >= 4 && f.graph.graph_requests().len() >= 4).await;
+    until(|| f.mcp.send_calls().len() >= 2).await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), 2);
+    for source in ["github", "microsoft-teams"] {
+        assert!(
+            sends.iter().any(|send| {
+                let args = send.tool_arguments.as_ref().unwrap();
+                let message = args["message"].as_str().unwrap();
+                args["threadId"] == "b"
+                    && message.contains(&format!("- source: {source}\n"))
+                    && message.contains("later")
+            }),
+            "{sends:?}"
+        );
+    }
+    // Overlapping subscriptions keep the baseline, even if the original
+    // subscriber leaves before the next change.
+    for (source, target) in targets {
+        f.command(&["subscribe", source, target, "c"]);
+        f.command(&["unsubscribe", source, target, "b"]);
+    }
+    f.github.push_all([event("continuous")]);
+    f.graph.push_all([page("continuous")]);
+    until(|| f.mcp.send_calls().len() >= 4).await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), 4);
+    for send in &sends[2..] {
+        let args = send.tool_arguments.as_ref().unwrap();
+        assert_eq!(args["threadId"], "c");
+        assert!(args["message"].as_str().unwrap().contains("continuous"));
+    }
     f.finish("");
 }
 

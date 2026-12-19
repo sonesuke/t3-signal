@@ -81,7 +81,21 @@ impl Github {
         })
     }
 
-    pub fn poll(&mut self, target: &Target) -> Result<Vec<Change>, Box<dyn std::error::Error>> {
+    pub fn run(
+        &mut self,
+        mut targets: impl FnMut() -> Option<Vec<Target>>,
+        mut report: impl FnMut(&Target, Result<Vec<Change>, Box<dyn std::error::Error>>),
+    ) {
+        while let Some(round) = targets() {
+            self.histories.retain(|target, _| round.contains(target));
+            for target in round {
+                report(&target, self.poll(&target));
+            }
+            std::thread::sleep(GITHUB_INTERVAL);
+        }
+    }
+
+    fn poll(&mut self, target: &Target) -> Result<Vec<Change>, Box<dyn std::error::Error>> {
         let url = format!("{}/repos/{target}/events", self.base);
         let body = ureq::get(url).call()?.body_mut().read_to_string()?;
         let events = detection::Response::Events(serde_json::from_str(&body)?);
