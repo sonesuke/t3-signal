@@ -2,6 +2,45 @@
 
 t3-signal — daemon that watches GitHub, AWS SNS, and Microsoft Teams and notifies T3 Code threads in a fixed format when a change occurs
 
+## Usage
+
+Run `nix build` from the repository root. Add the resulting binary to your path in each terminal.
+
+```sh
+export PATH="$PWD/result/bin:$PATH"
+```
+
+Set the MCP variables and the settings for the sources you want to watch in the daemon's environment. Start the daemon in the foreground.
+
+```sh
+t3-signal daemon
+```
+
+In another terminal, use the same socket and supply a T3 Code thread ID. Omit the final ID to use `T3CODE_THREAD_ID`.
+
+```sh
+t3-signal subscribe github owner/repo "$T3CODE_THREAD_ID"
+t3-signal subscribe aws-sns arn:aws:sns:us-east-1:123456789012:alerts "$T3CODE_THREAD_ID"
+t3-signal subscribe microsoft-teams 'team-id/channel-id' "$T3CODE_THREAD_ID"
+t3-signal list
+t3-signal list --format json
+t3-signal unsubscribe github owner/repo "$T3CODE_THREAD_ID"
+```
+
+| Adapter | Environment | Use |
+| --- | --- | --- |
+| Commands | `T3CODE_THREAD_ID` | Default thread for `subscribe`, `unsubscribe` and `list`. An explicit ID takes precedence. |
+| Commands and daemon | `T3_SIGNAL_SOCKET`, `HOME` | Unix socket path, defaulting to `$HOME/.t3-signal.sock`. Use a private directory. |
+| T3 Code | `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN` | MCP endpoint and bearer token for delivery. |
+| T3 Code | `T3_MCP_ENVIRONMENT_ID` | Optional linked environment ID. |
+| GitHub | `T3_SIGNAL_GITHUB_TOKEN` | Fine-grained personal access token with repository metadata read access. |
+| Microsoft Teams | `T3_SIGNAL_TEAMS_TENANT_ID`, `T3_SIGNAL_TEAMS_CLIENT_ID`, `T3_SIGNAL_TEAMS_CLIENT_SECRET` | Entra application credentials with the Graph application permission `ChannelMessage.Read.All`. |
+| AWS SNS | `T3_SIGNAL_SNS_LISTEN_ADDR` | HTTP listen address such as `127.0.0.1:8080`. Arrange public HTTPS forwarding and the SNS subscription separately. No AWS API credentials are used. |
+
+GitHub and Teams use the first successful poll as a baseline. GitHub polls at most once per minute per repository and honors longer server waits. Teams polls each channel daily. Removing the last subscription stops polling that target. Register the topic ARN locally before SNS sends its confirmation.
+
+The daemon reads configuration at startup. Missing source credentials or an unset SNS address silently disable that source. Its subscriptions still appear in `list`. The daemon writes only failed deliveries to standard error. Subscriptions and change history live in memory. After stopping the daemon, remove its socket file before restarting if the file remains.
+
 ## Development
 
 Enter the development environment with `direnv allow` (`.envrc` contains `use flake`) or `nix develop`.

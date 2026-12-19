@@ -43,11 +43,15 @@ pub fn exchange(request: Request) -> io::Result<Response> {
     Response::from_json(&receive(&stream)?).map_err(io::Error::other)
 }
 
-fn answer(mut stream: UnixStream, subscriptions: &mut Subscriptions) -> io::Result<()> {
+type State = tokio::sync::watch::Sender<Subscriptions>;
+
+fn answer(mut stream: UnixStream, subscriptions: &State) -> io::Result<()> {
     configure(&stream)?;
     let request = Request::from_json(&receive(&stream)?).map_err(io::Error::other)?;
-    let transition = respond(std::mem::take(subscriptions), request);
-    *subscriptions = transition.subscriptions;
+    let transition = respond(subscriptions.borrow().clone(), request);
+    if transition.subscriptions != *subscriptions.borrow() {
+        subscriptions.send_replace(transition.subscriptions);
+    }
     writeln!(
         stream,
         "{}",
@@ -55,11 +59,10 @@ fn answer(mut stream: UnixStream, subscriptions: &mut Subscriptions) -> io::Resu
     )
 }
 
-pub fn serve() -> io::Result<()> {
+pub fn serve(subscriptions: State) -> io::Result<()> {
     let listener = UnixListener::bind(path()?)?;
-    let mut subscriptions = Subscriptions::new();
     for stream in listener.incoming() {
-        if answer(stream?, &mut subscriptions).is_err() {
+        if answer(stream?, &subscriptions).is_err() {
             // Reject only this connection. The daemon stays silent and keeps serving.
             continue;
         }
