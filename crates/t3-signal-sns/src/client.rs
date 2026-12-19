@@ -1,14 +1,14 @@
 //! Outbound HTTPS client used by the AWS SNS I/O adapter to fetch signing certificates
 //! (`SigningCertURL`, `REQ-SNS-01`) and confirm subscriptions (`SubscribeURL`, `REQ-SNS-03`).
 //!
-//! No AWS API actions (`Subscribe`, `ConfirmSubscription`, `Unsubscribe`) are called by this
-//! adapter, so `REQ-SNS-06` holds without any AWS SigV4 request to sign.
+//! Confirmation uses the signed envelope's URL. This client does not invoke
+//! SNS API actions. The separate SQS transport signs both of its actions.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use reqwest::redirect::Policy;
+use reqwest::{StatusCode, redirect::Policy};
 use url::Url;
 
 use crate::config::MAX_CERT_PEM_BYTES;
@@ -63,6 +63,23 @@ impl ReqwestSnsClient {
     }
 }
 
+// A missing certificate or refused token is a definitive rejection. A
+// temporary outage or throttling leaves verification or confirmation pending.
+fn check_response(status: StatusCode) -> Result<(), SnsError> {
+    if status.is_success() {
+        Ok(())
+    } else if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        Err(SnsError::TemporarilyUnavailable(status.as_u16()))
+    } else {
+        Err(SnsError::RequestRejected(status.as_u16()))
+    }
+}
+
 impl SnsHttpClient for ReqwestSnsClient {
     fn fetch_signing_cert<'a>(
         &'a self,
@@ -76,12 +93,7 @@ impl SnsHttpClient for ReqwestSnsClient {
                 }
             })?;
 
-            if !response.status().is_success() {
-                return Err(SnsError::CertFetchFailed {
-                    url: url.to_string(),
-                    reason: format!("unexpected HTTP status {}", response.status().as_u16()),
-                });
-            }
+            check_response(response.status())?;
 
             let mut pem = Vec::new();
             while let Some(chunk) =
@@ -94,13 +106,10 @@ impl SnsHttpClient for ReqwestSnsClient {
                     })?
             {
                 if pem.len().saturating_add(chunk.len()) > self.max_cert_bytes {
-                    return Err(SnsError::CertFetchFailed {
-                        url: url.to_string(),
-                        reason: format!(
-                            "certificate body exceeds maximum size of {} bytes",
-                            self.max_cert_bytes
-                        ),
-                    });
+                    return Err(SnsError::InvalidCertificate(format!(
+                        "certificate body exceeds maximum size of {} bytes",
+                        self.max_cert_bytes
+                    )));
                 }
                 pem.extend_from_slice(&chunk);
             }
@@ -120,14 +129,7 @@ impl SnsHttpClient for ReqwestSnsClient {
                 }
             })?;
 
-            if !response.status().is_success() {
-                return Err(SnsError::ConfirmationFailed {
-                    url: url.to_string(),
-                    reason: format!("unexpected HTTP status {}", response.status().as_u16()),
-                });
-            }
-
-            Ok(())
+            check_response(response.status())
         })
     }
 }

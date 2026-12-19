@@ -1,15 +1,15 @@
 //! Loopback sources for the process tests.
-//! The listener still verifies a real signature on every delivery.
+//! The adapter still verifies a real signature on every delivery.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::Url;
 use t3_signal_core::{Change, Target};
 use t3_signal_sns::{
-    ConfigError, FixedClock, SnsConfig, SnsError, SnsHttpClient, SnsServer, TopicProvider,
-    listen_addr_from_env,
+    ConfigError, FixedClock, SnsAdapter, SnsConfig, SnsError, SnsHttpClient, TopicProvider,
 };
 use tokio::sync::mpsc;
 
@@ -45,19 +45,25 @@ impl SnsHttpClient for Certificates {
     }
 }
 
-pub async fn sns(
+pub fn sns(
     topics: Arc<dyn TopicProvider>,
     changes: mpsc::Sender<Change>,
-) -> Result<SnsServer, ConfigError> {
-    SnsServer::bind_with_parts(
-        listen_addr_from_env()?,
-        SnsConfig::default(),
+) -> Result<SnsAdapter, ConfigError> {
+    let addr = std::env::var("T3_SIGNAL_TEST_SQS_ADDR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cert = STANDARD
+        .decode(std::env::var("T3_SIGNAL_TEST_SQS_CERT").unwrap())
+        .unwrap();
+    SnsAdapter::with_parts(
+        SnsConfig::from_env()?,
+        super::queue::client(addr, &cert),
         topics,
         Arc::new(Certificates(std::env::var("T3_SIGNAL_TEST_SNS").unwrap())),
         Arc::new(FixedClock(super::sns::now_timestamp())),
         changes,
     )
-    .await
 }
 
 // The GitHub adapter fixes its HTTPS origin and its clock. Use its actual

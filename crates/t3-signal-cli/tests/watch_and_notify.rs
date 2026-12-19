@@ -9,12 +9,14 @@ mod endpoints;
 
 #[path = "../../t3-signal-t3code/tests/fake_mcp/mod.rs"]
 mod fake_mcp;
+#[path = "../../t3-signal-sns/tests/common/queue.rs"]
+mod queue;
 #[path = "../../t3-signal-sns/tests/common/mod.rs"]
 mod sns;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[path = "../../t3-signal-teams/tests/common/mod.rs"]
 mod teams;
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -52,7 +54,8 @@ async fn until(mut ready: impl FnMut() -> bool) {
 struct Fixture {
     child: Option<Child>,
     socket: PathBuf,
-    sns_url: String,
+    queue: queue::FakeQueue,
+    sequence: usize,
     mcp: FakeMcpServer,
     github: FakeServer,
     graph: FakeServer,
@@ -76,18 +79,16 @@ impl Fixture {
             sns::primary_identity().cert_pem.clone(),
         )
         .unwrap())]);
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let queue = queue::FakeQueue::start().await;
         let socket = PathBuf::from(format!(
             "/tmp/t3-watch-{}-{}",
             std::process::id(),
-            addr.port()
+            queue.addr.port()
         ));
         let mut command = if production {
             let mut cmd = Command::new(CLI);
-            cmd.env_remove("T3_SIGNAL_TEAMS_TENANT_ID");
+            cmd.env_remove("T3_SIGNAL_TEAMS_TENANT_ID")
+                .env_remove("AWS_SECRET_ACCESS_KEY");
             cmd
         } else {
             let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -98,6 +99,9 @@ impl Fixture {
                 .env("T3_SIGNAL_TEST_GITHUB", &github.base_url)
                 .env("T3_SIGNAL_TEST_GRAPH", &graph.base_url)
                 .env("T3_SIGNAL_TEST_SNS", &certificates.base_url)
+                .env("AWS_SECRET_ACCESS_KEY", "test-secret")
+                .env("T3_SIGNAL_TEST_SQS_ADDR", queue.addr.to_string())
+                .env("T3_SIGNAL_TEST_SQS_CERT", STANDARD.encode(queue.cert))
                 .env("T3_SIGNAL_TEAMS_TENANT_ID", teams::TENANT_ID)
                 .env("T3_SIGNAL_TEAMS_CLIENT_ID", teams::CLIENT_ID)
                 .env("T3_SIGNAL_TEAMS_CLIENT_SECRET", teams::CLIENT_SECRET);
@@ -106,7 +110,10 @@ impl Fixture {
         let child = command
             .arg("daemon")
             .env("T3_SIGNAL_SOCKET", &socket)
-            .env("T3_SIGNAL_SNS_LISTEN_ADDR", addr.to_string())
+            .env("T3_SIGNAL_SQS_QUEUE_URL", queue::URL)
+            .env("AWS_ACCESS_KEY_ID", "test-key")
+            .env("AWS_REGION", "us-east-1")
+            .env_remove("AWS_SESSION_TOKEN")
             .env("T3_MCP_URL", mcp.url())
             .env("T3_MCP_BEARER_TOKEN", TOKEN)
             .env("T3_SIGNAL_GITHUB_TOKEN", "github_pat_test")
@@ -123,7 +130,8 @@ impl Fixture {
         let f = Self {
             child: Some(child),
             socket,
-            sns_url: format!("http://{addr}/sns"),
+            queue,
+            sequence: 0,
             mcp,
             github,
             graph,
@@ -143,24 +151,20 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    async fn post(&self, topic: &str, id: &str) -> u16 {
+    async fn enqueue(&mut self, topic: &str, id: &str) {
         let message = sns::sign_message(
             sns::primary_identity(),
             SignatureVersion::V2,
             sns::make_notification(topic, id, None, "deploy complete", Default::default()),
         );
-        reqwest::Client::new()
-            .post(&self.sns_url)
-            .header("x-amz-sns-message-type", "Notification")
-            .header("x-amz-sns-message-id", id)
-            .header("x-amz-sns-topic-arn", topic)
-            .header("x-amz-sns-subscription-arn", format!("{topic}:sub"))
-            .body(sns::message_to_json(&message))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16()
+        self.sequence += 1;
+        let handle = format!("receipt-{}", self.sequence);
+        self.queue.receive().await.deliver(
+            &format!("sqs-{}", self.sequence),
+            &handle,
+            &sns::message_to_json(&message),
+        );
+        self.queue.delete(&handle).await.reply(200, "");
     }
 
     fn finish(mut self, stderr: &str) {
@@ -243,11 +247,22 @@ async fn req_watch_02() {
 
     f.command(&["subscribe", "aws-sns", TOPIC_A, "a"]);
     f.command(&["unsubscribe", "aws-sns", TOPIC_A, "a"]);
-    assert_eq!(f.post(TOPIC_A, "unwatched").await, 403);
+    // The production daemon lacks the AWS secret. No SQS CONNECT reaches the proxy.
     assert_eq!(f.command(&["list", "a"]), "");
     // Without Teams credentials there was no connection to Entra or Graph.
     assert_eq!(f.github.requests().len(), 1);
     assert!(f.mcp.send_calls().is_empty());
+    f.finish("");
+}
+
+#[tokio::test]
+async fn req_watch_02_unsubscribed_sns_message_is_deleted_without_a_post() {
+    let mut f = Fixture::start(false).await;
+    f.command(&["subscribe", "aws-sns", TOPIC_A, "a"]);
+    f.command(&["unsubscribe", "aws-sns", TOPIC_A, "a"]);
+    f.enqueue(TOPIC_A, "unwatched").await;
+    assert!(f.mcp.send_calls().is_empty());
+    assert_eq!(f.command(&["list", "a"]), "");
     f.finish("");
 }
 
@@ -468,7 +483,7 @@ async fn check_failed_restart(gap: bool) {
 
 #[tokio::test]
 async fn req_watch_03() {
-    let f = Fixture::start(false).await;
+    let mut f = Fixture::start(false).await;
     f.github.push_all([teams::with_status(500, &[], "failed")]);
     f.command(&["subscribe", "github", "owner/repo", "c"]);
     until(|| !f.github.requests().is_empty()).await;
@@ -476,11 +491,11 @@ async fn req_watch_03() {
         f.command(&["subscribe", "aws-sns", TOPIC_A, thread]);
     }
     f.command(&["subscribe", "aws-sns", TOPIC_B, "c"]);
-    assert_eq!(f.post(TOPIC_A, "one").await, 200);
-    assert_eq!(f.post(TOPIC_A, "one").await, 200);
+    f.enqueue(TOPIC_A, "one").await;
+    f.enqueue(TOPIC_A, "one").await;
     until(|| f.mcp.send_calls().len() >= 2).await;
     f.command(&["unsubscribe", "aws-sns", TOPIC_A, "a"]);
-    assert_eq!(f.post(TOPIC_A, "two").await, 200);
+    f.enqueue(TOPIC_A, "two").await;
     until(|| f.mcp.send_calls().len() >= 3).await;
     let mut threads: Vec<_> = f
         .mcp
@@ -496,15 +511,15 @@ async fn req_watch_03() {
     threads.sort();
     assert_eq!(threads, ["a", "b", "b"]);
     f.command(&["unsubscribe", "aws-sns", TOPIC_A, "b"]);
-    assert_eq!(f.post(TOPIC_A, "three").await, 403);
+    f.enqueue(TOPIC_A, "three").await;
     f.finish("");
 }
 
 #[tokio::test]
 async fn req_watch_04() {
-    let f = Fixture::start(false).await;
+    let mut f = Fixture::start(false).await;
     f.command(&["subscribe", "aws-sns", TOPIC_A, "a"]);
-    assert_eq!(f.post(TOPIC_A, "format").await, 200);
+    f.enqueue(TOPIC_A, "format").await;
     until(|| !f.mcp.send_calls().is_empty()).await;
     let expected = format!(
         "### t3-signal: aws-sns change\n- source: aws-sns\n- target: {TOPIC_A}\n- change: deploy complete\n- at: 2026-01-01T00:00:00Z\n- link: none"
@@ -533,13 +548,13 @@ async fn req_watch_04() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_watch_05() {
-    let f = Fixture::start(false).await;
+    let mut f = Fixture::start(false).await;
     f.mcp.set_default_send(SendBehavior::HttpError {
         status: 503,
         body: String::new(),
     });
     f.command(&["subscribe", "aws-sns", TOPIC_A, "a"]);
-    assert_eq!(f.post(TOPIC_A, "reject").await, 200);
+    f.enqueue(TOPIC_A, "reject").await;
     until(|| !f.mcp.send_calls().is_empty()).await;
     // A Teams change can reach another thread during the failed delivery's backoff.
     f.mcp.push_send_behaviors([SendBehavior::AcceptJson]);

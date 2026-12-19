@@ -25,15 +25,6 @@ use crate::message::{NotificationMessage, SignatureVersion, SnsMessage};
 /// Lifetime of an Amazon SNS subscription confirmation token: two days (`REQ-SNS-07`).
 pub const CONFIRMATION_TOKEN_TTL_SECS: u64 = 2 * 24 * 60 * 60;
 
-/// Maximum combined byte size of `Message` and `MessageAttributes` supported by Amazon SNS
-/// HTTP/HTTPS endpoints: 256 KiB (`REQ-SNS-09`).
-///
-/// This constant documents the accept-side payload requirement and is used by tests and callers
-/// inspecting payload size; the HTTP endpoint enforces [`crate::config::MAX_HTTP_BODY_BYTES`]
-/// (2 MiB) on the wire JSON body so any payload up to 256 KiB is accepted even with JSON escaping
-/// and envelope overhead.
-pub const MAX_NOTIFICATION_PAYLOAD_BYTES: usize = 262_144;
-
 /// Returns whether `host` is an Amazon SNS hostname on an AWS domain
 /// (`sns.<region>.amazonaws.com` or `sns.<region>.amazonaws.com.cn`), where `<region>` has the
 /// shape of an AWS region identifier (e.g. `us-east-1`, `ap-northeast-1`, `us-gov-west-1`,
@@ -471,23 +462,6 @@ pub fn check_topic_subscribed(
     } else {
         Err(SnsError::UnsubscribedTopic(topic_arn.to_string()))
     }
-}
-
-/// Combined UTF-8 byte length of `Message` and `MessageAttributes` (`REQ-SNS-09`).
-///
-/// Provided as accept-side / test-side documentation and measurement for the 256 KiB payload
-/// acceptance requirement.
-#[must_use]
-pub fn notification_payload_bytes(notification: &NotificationMessage) -> usize {
-    let attrs_bytes = notification
-        .message_attributes
-        .iter()
-        .fold(0usize, |acc, (name, attr)| {
-            acc.saturating_add(name.len())
-                .saturating_add(attr.data_type.len())
-                .saturating_add(attr.value.len())
-        });
-    notification.message.len().saturating_add(attrs_bytes)
 }
 
 /// Builds the single-line `<one line>` summary for an accepted SNS `Notification`.

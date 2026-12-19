@@ -48,8 +48,8 @@ async fn start(current: Current) {
         tokio::task::spawn_blocking(move || poll_teams(channels, tx, config));
     }
     let (notifications, sns) = mpsc::channel(128);
-    if let Ok(server) = endpoints::sns(Arc::new(current.clone()), notifications).await {
-        tokio::spawn(server.serve());
+    if let Ok(adapter) = endpoints::sns(Arc::new(current.clone()), notifications) {
+        tokio::spawn(adapter.run());
     }
     tokio::spawn(deliver(current, polled, sns));
 }
