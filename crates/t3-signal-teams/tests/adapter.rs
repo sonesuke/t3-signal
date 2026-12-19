@@ -22,16 +22,32 @@ use common::{
 use serde_json::{Value, json};
 use t3_signal_core::{Source, Target, UtcTimestamp};
 use t3_signal_teams::{
-    Adapter, AdapterError, Config, ConfigError, DeltaError, MAX_PAGES_PER_ROUND,
-    MAX_THROTTLE_RETRIES, MalformedTarget, Part, TokenError,
+    Adapter, AdapterError, Config, ConfigError, DEFAULT_POLL_INTERVAL, DeltaError,
+    MAX_PAGES_PER_ROUND, MAX_THROTTLE_RETRIES, MalformedTarget, Part, TokenError,
 };
 
-const INTERVAL: Duration = Duration::from_secs(60);
+/// The interval of the fixture: a minute, so that a test can cover two rounds. The default of
+/// the adapter is a day (Microsoft's polling requirements).
+const TEST_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The initial delta request of [`target`], as a request target: the channel id is
 /// percent-encoded in the path.
 fn initial_target() -> String {
     format!("/teams/{TEAM_ID}/channels/{ENCODED_CHANNEL}/messages/delta")
+}
+
+/// Another channel of the same team, polled after [`target`] in a round.
+fn other_target() -> Target {
+    Target::new(
+        Source::MicrosoftTeams,
+        format!("{TEAM_ID}/19:other_channel@thread.tacv2"),
+    )
+    .unwrap()
+}
+
+/// The initial delta request of [`other_target`], as a request target.
+fn other_initial_target() -> String {
+    format!("/teams/{TEAM_ID}/channels/19%3Aother_channel%40thread.tacv2/messages/delta")
 }
 
 /// The deep link of the message `id` of [`target`] on the default Microsoft Teams host, with the
@@ -63,7 +79,7 @@ fn fixture_configured(tune: impl FnOnce(&mut Config)) -> Fixture {
     let mut config = Config::new(TENANT_ID, CLIENT_ID, CLIENT_SECRET);
     config.graph_base_url = server.base_url.clone();
     config.login_base_url = server.base_url.clone();
-    config.poll_interval = INTERVAL;
+    config.poll_interval = TEST_INTERVAL;
     config.request_timeout = Duration::from_secs(5);
     tune(&mut config);
     let adapter = Adapter::new(config, clock.clone());
@@ -437,9 +453,10 @@ fn req_teams_06_gives_up_after_too_many_429_responses_without_a_panic() {
         error.to_string(),
         format!("Microsoft Graph kept answering 429 after {MAX_THROTTLE_RETRIES} retries")
     );
-    // The request and its retries, each after the wait of Retry-After.
+    // The request and its retries, and the wait after each 429 response, the last one included.
     assert_eq!(f.server.graph_requests().len(), retries + 1);
-    assert_eq!(f.clock.waits(), vec![Duration::from_secs(1); retries]);
+    assert_eq!(f.clock.waits(), vec![Duration::from_secs(1); retries + 1]);
+    assert_eq!(f.clock.now(), T0 + u64::try_from(retries + 1).unwrap());
     assert_eq!(f.adapter.delta_link(&target()), None);
 
     // The next round goes on, with the token still kept.
@@ -447,6 +464,103 @@ fn req_teams_06_gives_up_after_too_many_429_responses_without_a_panic() {
         .push_all([ok(delta_page(&f.server.delta_url("d1"), vec![]))]);
     assert!(poll_changes(&mut f).is_empty());
     assert_eq!(f.server.token_requests().len(), 1);
+}
+
+#[test]
+fn req_teams_06_the_wait_of_the_last_429_with_retry_after_is_honored_before_any_next_request() {
+    // The scenario of the review: five headerless 429s put the sixth request at T0 + 62; it is
+    // answered 429 with `Retry-After: 120`. The round ends `Throttled`, but only at T0 + 182:
+    // another target polled right after, and the next round of this target, are requested no
+    // earlier than that.
+    let mut f = fixture();
+    let (d_other, d2) = (f.server.delta_url("o1"), f.server.delta_url("d2"));
+    let mut script = vec![token("token-1", 3599)];
+    script.extend((0..MAX_THROTTLE_RETRIES).map(|_| with_status(429, &[], "")));
+    script.extend([
+        with_status(429, &[("Retry-After", "120")], ""),
+        ok(delta_page(&d_other, vec![])),
+        ok(delta_page(&d2, vec![])),
+    ]);
+    f.server.push_all(script);
+
+    let outcomes = f.adapter.poll(&[target(), other_target()]);
+    assert!(
+        matches!(&outcomes[0].result, Err(AdapterError::Throttled)),
+        "{:?}",
+        outcomes[0].result
+    );
+    assert!(
+        matches!(&outcomes[1].result, Ok(changes) if changes.is_empty()),
+        "{:?}",
+        outcomes[1].result
+    );
+    assert_eq!(
+        graph_times(&f),
+        [T0, T0 + 2, T0 + 6, T0 + 14, T0 + 30, T0 + 62, T0 + 182],
+        "the other target is requested once the Retry-After of the last 429 has elapsed"
+    );
+    assert_eq!(graph_targets(&f).last(), Some(&other_initial_target()));
+    assert_eq!(
+        f.clock.waits(),
+        [
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32),
+            Duration::from_secs(120)
+        ]
+    );
+    assert_eq!(f.adapter.delta_link(&target()), None);
+    assert_eq!(
+        f.adapter.delta_link(&other_target()),
+        Some(d_other.as_str())
+    );
+
+    // The next round of the throttled target starts no earlier than T0 + 182.
+    assert!(poll_changes(&mut f).is_empty());
+    assert_eq!(graph_times(&f).last(), Some(&(T0 + 182)));
+    assert_eq!(f.adapter.delta_link(&target()), Some(d2.as_str()));
+}
+
+#[test]
+fn req_teams_06_the_wait_of_the_last_429_without_retry_after_is_honored_before_any_next_request() {
+    // Without `Retry-After`, the backoff of the sixth 429 (64 s) is slept before the round ends.
+    let mut f = fixture();
+    let d_other = f.server.delta_url("o1");
+    let mut script = vec![token("token-1", 3599)];
+    script.extend((0..=MAX_THROTTLE_RETRIES).map(|_| with_status(429, &[], "")));
+    script.push(ok(delta_page(&d_other, vec![])));
+    f.server.push_all(script);
+
+    let outcomes = f.adapter.poll(&[target(), other_target()]);
+    assert!(
+        matches!(&outcomes[0].result, Err(AdapterError::Throttled)),
+        "{:?}",
+        outcomes[0].result
+    );
+    assert!(outcomes[1].result.is_ok(), "{:?}", outcomes[1].result);
+    assert_eq!(
+        graph_times(&f),
+        [T0, T0 + 2, T0 + 6, T0 + 14, T0 + 30, T0 + 62, T0 + 126],
+        "the other target is requested once the backoff of the last 429 has elapsed"
+    );
+    assert_eq!(
+        f.clock.waits(),
+        [
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32),
+            Duration::from_secs(64)
+        ]
+    );
+    assert_eq!(
+        f.server.token_requests().len(),
+        1,
+        "the token is kept across the waits"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -531,7 +645,7 @@ fn req_teams_08_next_round_reads_from_the_delta_link_and_reports_new_and_edited_
     // First round: the baseline, no change.
     assert!(poll_changes(&mut f).is_empty());
     // One interval later: the changes since the baseline.
-    f.clock.advance(INTERVAL);
+    f.clock.advance(TEST_INTERVAL);
     let noticed_at = UtcTimestamp::from_unix_seconds(T0 + 60);
     let changes = poll_changes(&mut f);
     let summaries: Vec<&str> = changes
@@ -774,7 +888,7 @@ fn req_teams_08_a_link_to_another_host_is_never_requested_with_the_token_nor_kep
         );
         assert_eq!(
             error.to_string(),
-            format!("the link {link} is not on the configured Microsoft Graph")
+            format!("the link {link:?} is not on the configured Microsoft Graph")
         );
         assert!(!error.to_string().contains('\n'));
         assert_eq!(
@@ -792,6 +906,70 @@ fn req_teams_08_a_link_to_another_host_is_never_requested_with_the_token_nor_kep
     }
     // A failed round reports nothing and keeps d1, so Microsoft Graph would answer the next
     // round from d1 with the same changes again; here the page scripted for d1 carries one.
+    let changes = poll_changes(&mut f);
+    let summaries: Vec<&str> = changes
+        .iter()
+        .map(|change| change.summary.as_str())
+        .collect();
+    assert_eq!(summaries, ["new message from Alice: after the bad links"]);
+    assert_eq!(f.adapter.delta_link(&target()), Some(d2.as_str()));
+}
+
+#[test]
+fn req_teams_08_a_malformed_link_is_refused_and_the_next_round_uses_the_kept_link() {
+    // The scenario of the review: a same-origin delta link with a literal space and a newline.
+    // It used to be kept, and every later round then failed before reaching the server.
+    let mut f = fixture();
+    let (d1, d2) = (f.server.delta_url("d1"), f.server.delta_url("d2"));
+    let malformed = format!("{}/teams/invalid path\n", f.server.base_url);
+    f.server.push_all([
+        token("token-1", 3599),
+        ok(delta_page(&d1, vec![])),
+        // Round 2: the malformed link as a delta link.
+        ok(delta_page(
+            &malformed,
+            vec![message("1", "Alice", "not reported", false)],
+        )),
+        // Round 3: the malformed link as a next link.
+        ok(next_page(
+            &malformed,
+            vec![message("2", "Alice", "not reported", false)],
+        )),
+        // Round 4: a good page from the kept link.
+        ok(delta_page(
+            &d2,
+            vec![message("3", "Alice", "after the bad links", false)],
+        )),
+    ]);
+
+    assert!(poll_changes(&mut f).is_empty());
+    for round in 2..=3 {
+        let error = poll_error(&mut f);
+        assert!(
+            matches!(&error, AdapterError::MalformedLink(url) if url.as_str() == malformed),
+            "round {round}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the link {:?} is not a URI the HTTP client can request",
+                malformed
+            )
+        );
+        assert!(!error.to_string().contains('\n'), "round {round}");
+        assert_eq!(
+            f.adapter.delta_link(&target()),
+            Some(d1.as_str()),
+            "round {round}: the good link is kept"
+        );
+        // Every request went to the kept good link; the malformed one reached no server.
+        assert_eq!(f.server.requests().len(), 1 + round, "round {round}");
+        assert!(
+            graph_targets(&f)[1..].iter().all(|t| *t == path_of(&d1)),
+            "round {round}: {:?}",
+            graph_targets(&f)
+        );
+    }
     let changes = poll_changes(&mut f);
     let summaries: Vec<&str> = changes
         .iter()
@@ -1066,7 +1244,7 @@ fn polling_waits_the_stated_interval_between_rounds() {
             vec![message("1", "Alice", "second round", false)],
         )),
     ]);
-    assert_eq!(f.adapter.config().poll_interval, INTERVAL);
+    assert_eq!(f.adapter.config().poll_interval, TEST_INTERVAL);
 
     let rounds = Cell::new(0);
     let mut summaries = Vec::new();
@@ -1084,7 +1262,7 @@ fn polling_waits_the_stated_interval_between_rounds() {
     assert_eq!(rounds.get(), 2);
     assert_eq!(
         f.clock.waits(),
-        [INTERVAL],
+        [TEST_INTERVAL],
         "one interval between the two rounds"
     );
     assert_eq!(graph_times(&f), [T0, T0 + 60]);
@@ -1103,7 +1281,8 @@ fn configuration_is_read_from_the_environment_and_refuses_missing_or_empty_value
     assert_eq!(config.graph_scope, "https://graph.microsoft.com/.default");
     assert_eq!(config.login_base_url, "https://login.microsoftonline.com");
     assert_eq!(config.teams_base_url, "https://teams.microsoft.com");
-    assert_eq!(config.poll_interval, Duration::from_secs(60));
+    assert_eq!(config.poll_interval, Duration::from_secs(86_400));
+    assert_eq!(DEFAULT_POLL_INTERVAL, Duration::from_secs(24 * 60 * 60));
     assert_eq!(config.request_timeout, Duration::from_secs(30));
     assert_eq!(config.max_pages_per_round, MAX_PAGES_PER_ROUND);
     assert_eq!(

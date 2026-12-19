@@ -10,8 +10,28 @@ use std::fmt;
 
 use crate::delta::DeltaError;
 use crate::message::{collapse_whitespace, excerpt};
-use crate::target::MalformedTarget;
+use crate::target::{LinkError, MalformedTarget};
 use crate::token::TokenError;
+
+/// The most characters of the quoted link in the message of a link error.
+const LINK_EXCERPT_LEN: usize = 240;
+
+/// `url` as a Rust string literal (so a space, a line break, or a byte outside ASCII shows as
+/// an escape and the message stays one line), cut to [`LINK_EXCERPT_LEN`] characters followed
+/// by `…`.
+fn quoted(url: &str) -> String {
+    let escaped = format!("{url:?}");
+    if escaped.chars().count() > LINK_EXCERPT_LEN {
+        let mut out: String = escaped
+            .chars()
+            .take(LINK_EXCERPT_LEN.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    } else {
+        escaped
+    }
+}
 
 /// A failure of one round of polling one target.
 #[derive(Debug)]
@@ -31,6 +51,10 @@ pub enum AdapterError {
     /// Microsoft Graph kept answering 429 after [`crate::MAX_THROTTLE_RETRIES`] retries
     /// (`REQ-TEAMS-06`).
     Throttled,
+    /// A `@odata.nextLink` or `@odata.deltaLink` is not a URI the HTTP client can request (a
+    /// space, a line break, a byte outside ASCII, no `scheme://authority`). It was neither
+    /// followed nor kept, so it cannot fail every later round; the kept delta link is as it was.
+    MalformedLink(String),
     /// A `@odata.nextLink` or `@odata.deltaLink` is not on the configured Microsoft Graph: another
     /// scheme or authority, or a path outside the base. It was not requested, so the bearer token
     /// did not reach another host; the kept delta link is as it was.
@@ -64,10 +88,15 @@ impl fmt::Display for AdapterError {
                 "Microsoft Graph kept answering 429 after {} retries",
                 crate::MAX_THROTTLE_RETRIES
             ),
+            Self::MalformedLink(url) => write!(
+                f,
+                "the link {} is not a URI the HTTP client can request",
+                quoted(url)
+            ),
             Self::ForeignLink(url) => write!(
                 f,
                 "the link {} is not on the configured Microsoft Graph",
-                collapse_whitespace(url)
+                quoted(url)
             ),
             Self::TooManyPages { max_pages } => write!(
                 f,
@@ -88,6 +117,7 @@ impl std::error::Error for AdapterError {
             Self::Status { .. }
             | Self::GoneAfterRestart
             | Self::Throttled
+            | Self::MalformedLink(_)
             | Self::ForeignLink(_)
             | Self::TooManyPages { .. } => None,
         }
@@ -97,6 +127,15 @@ impl std::error::Error for AdapterError {
 impl From<DeltaError> for AdapterError {
     fn from(error: DeltaError) -> Self {
         Self::Page(error)
+    }
+}
+
+impl From<LinkError> for AdapterError {
+    fn from(error: LinkError) -> Self {
+        match error {
+            LinkError::Malformed(url) => Self::MalformedLink(url),
+            LinkError::Foreign(url) => Self::ForeignLink(url),
+        }
     }
 }
 

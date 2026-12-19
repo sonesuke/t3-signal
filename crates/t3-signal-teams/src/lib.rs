@@ -11,7 +11,7 @@
 //! is an argument and every result is a return value.
 //!
 //! - [`target`]: the form of a `microsoft-teams` target, `<team-id>/<channel-id>`, the URLs of
-//!   one channel, and whether a link of a page is on the configured Microsoft Graph.
+//!   one channel, and the check a link of a page must pass to be followed or kept.
 //! - [`delta`]: change detection. From the kept `@odata.deltaLink` and one fetched page, which
 //!   messages are changes and what URL to request next (`REQ-TEAMS-08`).
 //! - [`message`]: one message of a page as a `Change`: `<one line>` and `<URL or none>`.
@@ -37,11 +37,14 @@ pub mod target;
 pub mod throttle;
 pub mod token;
 
-pub use adapter::{Adapter, Clock, Config, ConfigError, MAX_PAGES_PER_ROUND, Outcome, SystemClock};
+pub use adapter::{
+    Adapter, Clock, Config, ConfigError, DEFAULT_POLL_INTERVAL, MAX_PAGES_PER_ROUND, Outcome,
+    SystemClock,
+};
 pub use delta::{DeltaError, DeltaPage, DeltaState, Detection, Next, detect};
 pub use error::AdapterError;
 pub use message::{ChangeContext, EXCERPT_LEN, Message};
-pub use target::{ChannelTarget, MalformedTarget, Part, is_on_graph};
+pub use target::{ChannelTarget, LinkError, MalformedTarget, Part, check_link};
 pub use throttle::{
     BACKOFF_FIRST_WAIT, MAX_THROTTLE_RETRIES, backoff_wait, retry_after, throttle_wait,
 };

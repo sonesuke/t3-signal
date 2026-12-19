@@ -6,13 +6,15 @@
 //! Each id is non-empty and has no whitespace and no control character; the channel id has no
 //! `/`. A target of any other form is a value of [`MalformedTarget`].
 //!
-//! [`is_on_graph`] tells whether a `@odata.nextLink` or `@odata.deltaLink` of a page is on the
-//! configured Microsoft Graph, which is the condition for sending it the bearer token.
+//! [`check_link`] tells whether a `@odata.nextLink` or `@odata.deltaLink` of a page may be
+//! followed or kept: it must parse with the URI parser of the HTTP client, and be on the
+//! configured Microsoft Graph. A link that fails is a value of [`LinkError`].
 
 use std::fmt;
 use std::str::FromStr;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use ureq::http::Uri;
 
 /// The path segments of a URL: `A-Z a-z 0-9 - . _ ~` are kept, every other byte is
 /// percent-encoded (`:` and `@` of a channel id become `%3A` and `%40`).
@@ -135,41 +137,75 @@ impl fmt::Display for ChannelTarget {
     }
 }
 
-/// Whether `url` is on the Microsoft Graph that `graph_base_url` names: the same scheme and
-/// the same authority (`host` or `host:port`, compared without case), and a path that is the
-/// base's path or under it. The `@odata.nextLink` and `@odata.deltaLink` of a page are requested
-/// with the bearer token only when this holds, so a link to another host never gets the token.
-/// A base without a path accepts every path; a URL without `scheme://authority` is on no Graph.
-#[must_use]
-pub fn is_on_graph(graph_base_url: &str, url: &str) -> bool {
-    let Some((base_scheme, base_authority, base_path)) =
-        split_url(graph_base_url.trim_end_matches('/'))
-    else {
-        return false;
-    };
-    let Some((scheme, authority, path)) = split_url(url) else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case(base_scheme)
-        && authority.eq_ignore_ascii_case(base_authority)
-        && (base_path == "/" || path == base_path || path.starts_with(&format!("{base_path}/")))
+/// Why a `@odata.nextLink` or `@odata.deltaLink` of a page is neither followed nor kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    /// Not a URI the HTTP client can request: a character no request can carry (a space, a line
+    /// break, a byte outside ASCII), or a form its parser refuses (no `scheme://authority`, a
+    /// path that does not start with `/`).
+    Malformed(String),
+    /// A URI that is not on the configured Microsoft Graph: another scheme or authority, or a
+    /// path outside the base path. A URI without scheme or authority, such as `/v1.0/teams`, is
+    /// `Foreign` too.
+    Foreign(String),
 }
 
-/// The `scheme`, the `authority`, and the path (with its leading `/`, without its query) of an
-/// absolute URL `scheme://authority/path?query`; a URL with no scheme, no authority, or no
-/// authority followed by `://` is `None`.
-fn split_url(url: &str) -> Option<(&str, &str, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let slash = rest.as_bytes().iter().position(|&b| b == b'/');
-    let (authority, path) = match slash {
-        Some(index) => rest.split_at(index),
-        None => (rest, "/"),
-    };
-    if scheme.is_empty() || authority.is_empty() {
-        return None;
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(url) => write!(f, "not a URI the HTTP client can request: {url:?}"),
+            Self::Foreign(url) => {
+                write!(f, "not on the configured Microsoft Graph: {url:?}")
+            }
+        }
     }
-    let path = path.split('?').next().unwrap_or(path);
-    Some((scheme, authority, path))
+}
+
+impl std::error::Error for LinkError {}
+
+/// Checks the link `url` of a page before the adapter follows or keeps it.
+///
+/// `url` must be ASCII and must parse with the URI parser of the HTTP client (`http::Uri`, the
+/// one `ureq` parses a request target with), so that a link with a character no request can carry
+/// is refused here instead of failing every later request (`http::Uri` alone accepts bytes outside
+/// ASCII, which a request line cannot carry unencoded); and it must be on the Microsoft Graph that
+/// `graph_base_url` names: the same scheme, the same authority (`host` or `host:port`, compared
+/// without case), and a path that is the base's path or under it. The query of `url` is not read
+/// or changed: the state tokens in it are opaque and the adapter requests the link as it was
+/// given. A base without a path accepts every path.
+///
+/// # Errors
+///
+/// [`LinkError::Malformed`] when `url` has a byte outside ASCII or does not parse;
+/// [`LinkError::Foreign`] when `url` parses but is not on the configured Microsoft Graph, which
+/// is also the answer for every link when `graph_base_url` does not parse.
+pub fn check_link(graph_base_url: &str, url: &str) -> Result<(), LinkError> {
+    if !url.is_ascii() {
+        return Err(LinkError::Malformed(url.to_string()));
+    }
+    let link: Uri = url
+        .parse()
+        .map_err(|_| LinkError::Malformed(url.to_string()))?;
+    let Ok(base): Result<Uri, _> = graph_base_url.trim_end_matches('/').parse() else {
+        return Err(LinkError::Foreign(url.to_string()));
+    };
+    let same_scheme = link
+        .scheme()
+        .zip(base.scheme())
+        .is_some_and(|(l, b)| l.as_str().eq_ignore_ascii_case(b.as_str()));
+    let same_authority = link
+        .authority()
+        .zip(base.authority())
+        .is_some_and(|(l, b)| l.as_str().eq_ignore_ascii_case(b.as_str()));
+    let base_path = base.path();
+    let path = link.path();
+    let under_base =
+        base_path == "/" || path == base_path || path.starts_with(&format!("{base_path}/"));
+    if same_scheme && same_authority && under_base {
+        Ok(())
+    } else {
+        Err(LinkError::Foreign(url.to_string()))
+    }
 }
 
 /// Whether `c` has no place in a team id or a channel id.

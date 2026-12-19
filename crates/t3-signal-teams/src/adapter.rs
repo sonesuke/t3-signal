@@ -16,11 +16,14 @@
 //! - **Throttling (`REQ-TEAMS-06`):** after a 429 response, the request is sent again once the
 //!   seconds of `Retry-After` have elapsed, or once the exponential backoff has elapsed when the
 //!   header is absent ([`crate::throttle`]).
-//! - **Interval:** [`Adapter::run`] waits [`Config::poll_interval`] between two rounds.
-//! - **Links and pages:** a `@odata.nextLink` or `@odata.deltaLink` is requested only when it is
-//!   on the configured Microsoft Graph ([`crate::target::is_on_graph`]), so the bearer token is
-//!   never sent to another host; and a round reads at most [`Config::max_pages_per_round`] pages,
-//!   so links that do not advance end in [`AdapterError::TooManyPages`].
+//! - **Interval:** [`Adapter::run`] waits [`Config::poll_interval`] between two rounds; the
+//!   default is one round a day, the most that Microsoft's polling requirements allow.
+//! - **Links and pages:** a `@odata.nextLink` or `@odata.deltaLink` is followed or kept only when
+//!   it passes [`crate::target::check_link`]: it parses with the URI parser of the HTTP client,
+//!   and it is on the configured Microsoft Graph, so the bearer token is never sent to another
+//!   host and no link that cannot be requested is ever kept. A round reads at most
+//!   [`Config::max_pages_per_round`] pages, so links that do not advance end in
+//!   [`AdapterError::TooManyPages`].
 //!
 //! The time and the waits go through [`Clock`], so that a test can pass paused time. The
 //! failures of a round are values of [`AdapterError`]: one target failing does not stop the
@@ -38,14 +41,18 @@ use ureq::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use crate::delta::{DeltaPage, DeltaState, Next, detect};
 use crate::error::AdapterError;
 use crate::message::ChangeContext;
-use crate::target::{ChannelTarget, is_on_graph};
+use crate::target::{ChannelTarget, check_link};
 use crate::throttle::{MAX_THROTTLE_RETRIES, throttle_wait};
 use crate::token::{Token, TokenError};
 
-/// The time between two rounds of polling: one request per minute and per channel is far below
-/// the one request per second and per channel that Microsoft lists for a channel's messages, and
-/// leaves the room that the waits after 429 need.
-pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// The time between two rounds of polling: one round a day. Microsoft's Teams API overview
+/// limits polling to see whether a resource has changed to once per day (only
+/// `teamsAsyncOperation` may be polled more often) and names change notifications (webhooks) as
+/// the way to hear of changes more often; apps that poll more "will be considered in violation of
+/// the Microsoft APIs Terms of Use"
+/// (<https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview#polling-requirements>).
+/// The request ceilings of Microsoft Graph's throttling limits are a separate, higher bound.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(86_400);
 
 /// The time limit of one HTTP request.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -380,15 +387,14 @@ impl Adapter {
                             .iter()
                             .map(|message| message.to_change(&context, noticed_at)),
                     );
-                    // A link of the page is followed or kept only when it is on the configured
-                    // Microsoft Graph; a link to another host is never requested with the token,
-                    // and never kept.
+                    // A link of the page is followed or kept only when it passes `check_link`:
+                    // a link that is not a requestable URI is neither followed nor kept, so it
+                    // cannot make every later round fail; a link to another host is never
+                    // requested with the token.
                     let link = match &detection.next {
                         Next::More(link) | Next::Complete(link) => link,
                     };
-                    if !is_on_graph(&self.config.graph_base_url, link) {
-                        return Err(AdapterError::ForeignLink(link.clone()));
-                    }
+                    check_link(&self.config.graph_base_url, link)?;
                     match detection.next {
                         Next::More(next) => url = next,
                         Next::Complete(delta) => {
@@ -413,18 +419,21 @@ impl Adapter {
         }
     }
 
-    /// Sends `GET url` and returns the response. `url` must be on the configured Microsoft Graph
-    /// ([`is_on_graph`]), or it is [`AdapterError::ForeignLink`] and is not requested: a
+    /// Sends `GET url` and returns the response. `url` must pass [`check_link`], or it is
+    /// [`AdapterError::MalformedLink`] or [`AdapterError::ForeignLink`] and is not requested: a
     /// `@odata.nextLink` or `@odata.deltaLink` of a page never sends the bearer token to another
-    /// host. After a 429 response the request is sent again once the wait of `REQ-TEAMS-06` has
-    /// elapsed, at most [`MAX_THROTTLE_RETRIES`] times, and the access token is taken before
-    /// every attempt, so that a retry after a wait re-checks whether the token must be replaced
-    /// before it expires (`REQ-TEAMS-05`). A 401 response drops the kept token, so that the next
-    /// request obtains a new one.
+    /// host. This is the one place that attaches the token, so it makes the check itself.
+    ///
+    /// After a 429 response the request is sent again once the wait of `REQ-TEAMS-06` has
+    /// elapsed, at most [`MAX_THROTTLE_RETRIES`] times. Every 429 response is waited for before
+    /// anything else happens, the one after which the retries end too: the wait of that one is
+    /// slept before [`AdapterError::Throttled`] is returned, so that no request, to this target
+    /// or to another, is made before the seconds of `Retry-After` or the backoff have elapsed.
+    /// The access token is taken before every attempt, so that a retry after a wait re-checks
+    /// whether the token must be replaced before it expires (`REQ-TEAMS-05`). A 401 response
+    /// drops the kept token, so that the next request obtains a new one.
     fn get(&mut self, url: &str) -> Result<HttpResponse, AdapterError> {
-        if !is_on_graph(&self.config.graph_base_url, url) {
-            return Err(AdapterError::ForeignLink(url.to_string()));
-        }
+        check_link(&self.config.graph_base_url, url)?;
         let mut throttled = 0u32;
         loop {
             let token = self.access_token()?;
@@ -441,12 +450,14 @@ impl Adapter {
                 }
                 return Ok(response);
             }
+            self.clock.sleep(throttle_wait(
+                response.retry_after.as_deref(),
+                throttled + 1,
+            ));
             throttled += 1;
             if throttled > MAX_THROTTLE_RETRIES {
                 return Err(AdapterError::Throttled);
             }
-            self.clock
-                .sleep(throttle_wait(response.retry_after.as_deref(), throttled));
         }
     }
 
