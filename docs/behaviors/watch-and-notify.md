@@ -75,6 +75,7 @@ The daemon holds `subscriptions`: a set of records, each with `source`, `target`
 
 - A cell that lists several levels stands for one combination per listed level, with the same expected value for each. A cell that says any level stands for every level of that factor.
 - `unchanged` in `state after` means the factor keeps its level.
+- Each subscription is treated with the `thread` level of its own T3 Code thread; when the threads of several subscriptions differ in acceptance, each subscription gets the expected value of its own level.
 - Exponential backoff: the wait before each retry is twice the one before.
 - `delivery failure line`: one line that names the `source`, the `target`, and the `thread` of the failed delivery.
 

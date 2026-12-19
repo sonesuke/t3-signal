@@ -66,7 +66,8 @@ A T3 Code thread manages its subscriptions with the `subscribe`, `unsubscribe`, 
 
 | `daemon` | `subscriptions` | `thread` | `--format` | `exit status` | `standard output` | `standard error` | `state after` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `reachable` | `none` | `thread id` or `omitted` | `text` or `json` | `0` | empty | empty | `subscriptions` unchanged; `daemon` unchanged |
+| `reachable` | `none` | `thread id` or `omitted` | `text` | `0` | empty | empty | `subscriptions` unchanged; `daemon` unchanged |
+| `reachable` | `none` | `thread id` or `omitted` | `json` | `0` | `[]` | empty | `subscriptions` unchanged; `daemon` unchanged |
 | `reachable` | `one or more` | `thread id` or `omitted` | `text` | `0` | one line per subscription: `<source>\t<target>\t<thread>` | empty | `subscriptions` unchanged; `daemon` unchanged |
 | `reachable` | `one or more` | `thread id` or `omitted` | `json` | `0` | one JSON array with one object per subscription | empty | `subscriptions` unchanged; `daemon` unchanged |
 | any level | any level | `thread id` or `omitted` | `unknown` | `2` | empty | `usage error diagnostic` | `subscriptions` unchanged; `daemon` unchanged |
@@ -76,7 +77,7 @@ A T3 Code thread manages its subscriptions with the `subscribe`, `unsubscribe`, 
 - `omitted` in a `thread` cell is `omitted` and resolved. `list` lists the subscriptions of that `thread`.
 - `unchanged` in `state after` means the factor keeps its level.
 - `<source>`, `<target>`, and `<thread>` are the `source`, `target`, and `thread` of the subscription's record.
-- The JSON array has one object per subscription with the keys `source`, `target`, and `thread` and the record's values.
+- The JSON array has one object per subscription with the keys `source`, `target`, and `thread` and the record's values; it is `[]` when `subscriptions` is `none`.
 - Lines and objects are ordered by `source`, then `target`, then `thread`.
 - `list` checks `--format` before it talks to the daemon.
 - `usage error diagnostic`: one line that names the unknown `--format` value.
@@ -84,9 +85,9 @@ A T3 Code thread manages its subscriptions with the `subscribe`, `unsubscribe`, 
 
 ## Requirements
 
-- **`REQ-LIST-01` (none):** When `daemon` is `reachable`, `subscriptions` is `none`, and `thread` is resolved, `list` ends with exit status `0`, writes nothing on standard output, writes nothing on standard error, and leaves `subscriptions` unchanged.
+- **`REQ-LIST-01` (none):** When `daemon` is `reachable`, `subscriptions` is `none`, `thread` is resolved, and `--format` is `text`, `list` ends with exit status `0`, writes nothing on standard output, writes nothing on standard error, and leaves `subscriptions` unchanged.
 - **`REQ-LIST-02` (text output):** When `daemon` is `reachable`, `subscriptions` is `one or more`, `thread` is resolved, and `--format` is `text`, `list` ends with exit status `0`, writes one line per subscription `<source>\t<target>\t<thread>` ordered by `source`, then `target`, then `thread`, writes nothing on standard error, and leaves `subscriptions` unchanged.
-- **`REQ-LIST-03` (JSON output):** When `daemon` is `reachable`, `subscriptions` is `one or more`, `thread` is resolved, and `--format` is `json`, `list` ends with exit status `0`, writes one JSON array with one object per subscription with the keys `source`, `target`, and `thread`, in the order of the `text` lines, writes nothing on standard error, and leaves `subscriptions` unchanged.
+- **`REQ-LIST-03` (JSON output):** When `daemon` is `reachable`, `subscriptions` is at any level, `thread` is resolved, and `--format` is `json`, `list` ends with exit status `0`, writes one JSON array with one object per subscription with the keys `source`, `target`, and `thread`, in the order of the `text` lines, and `[]` when `subscriptions` is `none`, writes nothing on standard error, and leaves `subscriptions` unchanged.
 - **`REQ-LIST-04` (unknown format):** When `--format` is `unknown` and `thread` is resolved, `list` ends with exit status `2`, writes nothing on standard output, writes one `usage error diagnostic` on standard error, and leaves `subscriptions` unchanged.
-- **`REQ-LIST-05` (daemon unreachable):** When `daemon` is `unreachable` and `thread` is resolved, `list` ends with exit status `2`, writes nothing on standard output, writes one `operational error diagnostic` on standard error, and leaves `subscriptions` unchanged.
+- **`REQ-LIST-05` (daemon unreachable):** When `daemon` is `unreachable`, `subscriptions` is at any level, `--format` is `text` or `json`, and `thread` is resolved, `list` ends with exit status `2`, writes nothing on standard output, writes one `operational error diagnostic` on standard error, and leaves `subscriptions` unchanged.
 - **`REQ-LIST-06` (unresolved thread):** When `thread` is `omitted` and cannot be resolved from the T3 Code environment, `list` does not run.
