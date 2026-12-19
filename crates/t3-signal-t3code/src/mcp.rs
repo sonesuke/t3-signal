@@ -50,6 +50,7 @@ pub struct SendAck {
 #[derive(Default)]
 struct SessionState {
     initialized: bool,
+    generation: u64,
     session_id: Option<String>,
 }
 
@@ -57,6 +58,27 @@ impl fmt::Debug for SessionState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionState")
             .field("initialized", &self.initialized)
+            .field("generation", &self.generation)
+            .field(
+                "session_id",
+                &self.session_id.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Snapshot of one initialized MCP session generation used to bind discovery, routing, and
+/// dispatch within a single delivery attempt.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SessionHandle {
+    generation: u64,
+    session_id: Option<String>,
+}
+
+impl fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("generation", &self.generation)
             .field(
                 "session_id",
                 &self.session_id.as_ref().map(|_| "<redacted>"),
@@ -100,14 +122,28 @@ impl McpClient {
         })
     }
 
+    /// Ensures an active MCP session exists and returns its generation handle.
+    pub(crate) async fn acquire_session(&self) -> Result<SessionHandle, T3CodeError> {
+        self.ensure_session().await
+    }
+
     /// Queries `orchestrator_capabilities` to learn the caller's `(runtimeMode, interactionMode)`.
     pub(crate) async fn read_caller_modes(&self) -> Result<ThreadModes, T3CodeError> {
+        let session = self.ensure_session().await?;
+        self.read_caller_modes_in_session(&session).await
+    }
+
+    /// Queries `orchestrator_capabilities` bound to `session`.
+    pub(crate) async fn read_caller_modes_in_session(
+        &self,
+        session: &SessionHandle,
+    ) -> Result<ThreadModes, T3CodeError> {
         let mut args = serde_json::Map::new();
         if let Some(env_id) = &self.environment_id {
             args.insert("environmentId".to_string(), Value::String(env_id.clone()));
         }
         let payload: CapabilitiesPayload = self
-            .call_tool("orchestrator_capabilities", Value::Object(args))
+            .call_tool_in_session(session, "orchestrator_capabilities", Value::Object(args))
             .await?;
         Ok(ThreadModes::new(
             payload.runtime_mode,
@@ -120,6 +156,16 @@ impl McpClient {
         &self,
         thread_id: &ThreadId,
     ) -> Result<ThreadInfo, T3CodeError> {
+        let session = self.ensure_session().await?;
+        self.read_thread_in_session(&session, thread_id).await
+    }
+
+    /// Calls `t3_thread_read` (`limit: 1`) bound to `session`.
+    pub(crate) async fn read_thread_in_session(
+        &self,
+        session: &SessionHandle,
+        thread_id: &ThreadId,
+    ) -> Result<ThreadInfo, T3CodeError> {
         let mut args = serde_json::Map::new();
         args.insert(
             "threadId".to_string(),
@@ -130,7 +176,7 @@ impl McpClient {
             args.insert("environmentId".to_string(), Value::String(env_id.clone()));
         }
         let payload: ThreadReadPayload = self
-            .call_tool("t3_thread_read", Value::Object(args))
+            .call_tool_in_session(session, "t3_thread_read", Value::Object(args))
             .await?;
         let parsed_thread_id = ThreadId::new(payload.thread.thread_id).map_err(|_| {
             T3CodeError::InvalidToolPayload {
@@ -172,9 +218,11 @@ impl McpClient {
         })
     }
 
-    /// Calls `t3_thread_send` with `threadId`, `message`, `mode`, and `clientRequestId`.
-    pub(crate) async fn send_thread(
+    /// Calls `t3_thread_send` bound to `session` with `threadId`, `message`, `mode`, and
+    /// `clientRequestId`.
+    pub(crate) async fn send_thread_in_session(
         &self,
+        session: &SessionHandle,
         thread_id: &ThreadId,
         message: &str,
         mode: SendMode,
@@ -200,7 +248,7 @@ impl McpClient {
             args.insert("environmentId".to_string(), Value::String(env_id.clone()));
         }
         let payload: ThreadSendPayload = self
-            .call_tool("t3_thread_send", Value::Object(args))
+            .call_tool_in_session(session, "t3_thread_send", Value::Object(args))
             .await?;
         let ack_thread =
             ThreadId::new(payload.thread_id).map_err(|_| T3CodeError::InvalidToolPayload {
@@ -225,20 +273,26 @@ impl McpClient {
         })
     }
 
-    async fn call_tool<T: DeserializeOwned>(
+    async fn call_tool_in_session<T: DeserializeOwned>(
         &self,
+        session: &SessionHandle,
         tool: &'static str,
         arguments: Value,
     ) -> Result<T, T3CodeError> {
-        let session_id = self.ensure_session().await?;
+        {
+            let guard = self.session.lock().await;
+            if !guard.initialized || guard.generation != session.generation {
+                return Err(T3CodeError::SessionChanged);
+            }
+        }
         match self
-            .call_tool_once(tool, &arguments, session_id.as_deref())
+            .call_tool_once(tool, &arguments, session.session_id.as_deref())
             .await
         {
             Ok(value) => Ok(value),
             Err(err) => {
-                if session_id.is_some() && is_session_expired_error(&err) {
-                    self.invalidate_session(&session_id).await;
+                if session.session_id.is_some() && is_session_expired_error(&err) {
+                    self.invalidate_session(&session.session_id).await;
                 }
                 Err(self.redact_error(err))
             }
@@ -261,10 +315,13 @@ impl McpClient {
         }
     }
 
-    async fn ensure_session(&self) -> Result<Option<String>, T3CodeError> {
+    async fn ensure_session(&self) -> Result<SessionHandle, T3CodeError> {
         let mut guard = self.session.lock().await;
         if guard.initialized {
-            return Ok(guard.session_id.clone());
+            return Ok(SessionHandle {
+                generation: guard.generation,
+                session_id: guard.session_id.clone(),
+            });
         }
         let id = self.next_request_id();
         let init_req = JsonRpcRequest {
@@ -314,8 +371,12 @@ impl McpClient {
             .map_err(|err| self.redact_error(err))?;
 
         guard.initialized = true;
+        guard.generation = guard.generation.wrapping_add(1);
         guard.session_id = session_id.clone();
-        Ok(session_id)
+        Ok(SessionHandle {
+            generation: guard.generation,
+            session_id,
+        })
     }
 
     async fn call_tool_once<T: DeserializeOwned>(
@@ -405,15 +466,21 @@ impl McpClient {
             }
             let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
             // Preserve HttpStatus { status: 404 } for 404 responses; for other non-success codes
-            // (such as HTTP 400 with a JSON-RPC error object), surface the JSON-RPC error.
+            // (such as HTTP 400 with a JSON-RPC error object), surface the JSON-RPC error only
+            // when its id matches this request or is absent/null so a foreign-ID error cannot
+            // falsely invalidate a valid session.
             if status != reqwest::StatusCode::NOT_FOUND
                 && let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(&text)
                 && let Some(err) = rpc.error
             {
-                return Err(self.redact_error(T3CodeError::JsonRpc {
-                    code: err.code,
-                    message: err.message,
-                }));
+                let matches_id = rpc.id.as_ref().and_then(Value::as_u64) == Some(body.id);
+                let is_idless = rpc.id.as_ref().is_none_or(Value::is_null);
+                if matches_id || is_idless {
+                    return Err(self.redact_error(T3CodeError::JsonRpc {
+                        code: err.code,
+                        message: err.message,
+                    }));
+                }
             }
             let redacted = self.bearer_token.redact(&text);
             return Err(T3CodeError::HttpStatus {
@@ -645,11 +712,11 @@ async fn read_sse_rpc_response_bounded(
     let mut data_lines: Vec<String> = Vec::new();
 
     while let Some(chunk) = resp.chunk().await.map_err(T3CodeError::Transport)? {
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > max_bytes {
-            return Err(T3CodeError::ResponseTooLarge { max_bytes });
-        }
-        pending.extend_from_slice(&chunk);
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        let overflowed = chunk.len() > remaining;
+        let allowed = chunk.get(..chunk.len().min(remaining)).unwrap_or(&[]);
+        total_bytes = total_bytes.saturating_add(allowed.len());
+        pending.extend_from_slice(allowed);
 
         while let Some(newline_pos) = pending.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = pending.drain(..=newline_pos).collect();
@@ -664,6 +731,10 @@ async fn read_sse_rpc_response_bounded(
             if let Some(matched) = process_sse_line(line, &mut data_lines, expected_id)? {
                 return Ok(matched);
             }
+        }
+
+        if overflowed {
+            return Err(T3CodeError::ResponseTooLarge { max_bytes });
         }
     }
 

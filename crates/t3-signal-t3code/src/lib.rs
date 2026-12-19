@@ -36,7 +36,7 @@ pub use error::{ConfigError, T3CodeError};
 pub use mcp::SendAck;
 pub use modes::{InteractionMode, MAX_PARENT_HOPS, RuntimeMode, ThreadInfo, ThreadModes};
 
-use mcp::McpClient;
+use mcp::{McpClient, SessionHandle};
 
 /// Confirmation of one delivered notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,13 +113,36 @@ impl T3CodeAdapter {
         &self,
         requested: &ThreadId,
     ) -> Result<ThreadId, T3CodeError> {
-        let daemon_modes = self.daemon_modes().await?;
+        let session = self.client.acquire_session().await?;
+        self.resolve_target_thread_in_session(&session, requested)
+            .await
+    }
+
+    async fn daemon_modes_in_session(
+        &self,
+        session: &SessionHandle,
+    ) -> Result<ThreadModes, T3CodeError> {
+        if let Some(modes) = self.config.daemon_modes {
+            return Ok(modes);
+        }
+        self.client.read_caller_modes_in_session(session).await
+    }
+
+    async fn resolve_target_thread_in_session(
+        &self,
+        session: &SessionHandle,
+        requested: &ThreadId,
+    ) -> Result<ThreadId, T3CodeError> {
+        let daemon_modes = self.daemon_modes_in_session(session).await?;
         let mut current = requested.clone();
         let mut visited = HashSet::new();
         visited.insert(current.as_str().to_string());
 
         for _hop in 0..=MAX_PARENT_HOPS {
-            let info = self.client.read_thread(&current).await?;
+            let info = self
+                .client
+                .read_thread_in_session(session, &current)
+                .await?;
             if info.read_only {
                 let Some(parent) = info.parent_thread_id else {
                     return Err(
@@ -198,7 +221,22 @@ impl T3CodeAdapter {
         // Attempt 0 is the initial call; attempts 1..=RETRY_COUNT are the retries after each wait.
         let mut attempt = 0usize;
         loop {
-            let target = match self.resolve_target_thread(&delivery.thread).await {
+            let session = match self.client.acquire_session().await {
+                Ok(handle) => handle,
+                Err(err) => {
+                    if let Some(&wait) = waits.get(attempt).filter(|_| err.is_retryable()) {
+                        tokio::time::sleep(wait).await;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(record_failure(delivery, stderr, err));
+                }
+            };
+
+            let target = match self
+                .resolve_target_thread_in_session(&session, &delivery.thread)
+                .await
+            {
                 Ok(resolved) => {
                     if let Some(previous) = &dispatched_target
                         && previous != &resolved
@@ -222,10 +260,10 @@ impl T3CodeAdapter {
                 }
             };
 
-            dispatched_target = Some(target.clone());
             match self
                 .client
-                .send_thread(
+                .send_thread_in_session(
+                    &session,
                     &target,
                     &delivery.message,
                     self.config.send_mode,
@@ -242,6 +280,9 @@ impl T3CodeAdapter {
                     });
                 }
                 Err(err) => {
+                    if !matches!(err, T3CodeError::SessionChanged) {
+                        dispatched_target = Some(target);
+                    }
                     if let Some(&wait) = waits.get(attempt).filter(|_| err.is_retryable()) {
                         tokio::time::sleep(wait).await;
                         attempt = attempt.saturating_add(1);

@@ -63,6 +63,8 @@ pub enum T3CodeError {
         /// Short bounded excerpt of the response body, with credentials redacted.
         body: String,
     },
+    /// The active MCP session generation changed between validation and dispatch on this attempt.
+    SessionChanged,
     /// The MCP server returned an invalid or unexpected HTTP header value.
     InvalidHeader {
         /// Header name.
@@ -167,6 +169,7 @@ impl T3CodeError {
         match self {
             Self::Transport(_)
             | Self::HttpStatus { .. }
+            | Self::SessionChanged
             | Self::InvalidHeader { .. }
             | Self::ResponseTooLarge { .. }
             | Self::Protocol { .. }
@@ -194,6 +197,9 @@ impl fmt::Display for T3CodeError {
                 } else {
                     write!(f, "T3 Code MCP server returned HTTP {status}: {body}")
                 }
+            }
+            Self::SessionChanged => {
+                f.write_str("T3 Code MCP session changed during delivery attempt")
             }
             Self::InvalidHeader { name, detail } => {
                 write!(f, "invalid HTTP header {name}: {detail}")
@@ -273,6 +279,7 @@ impl std::error::Error for T3CodeError {
             Self::Transport(err) => Some(err),
             Self::FailureRecordWrite { io_error, .. } => Some(io_error),
             Self::HttpStatus { .. }
+            | Self::SessionChanged
             | Self::InvalidHeader { .. }
             | Self::ResponseTooLarge { .. }
             | Self::Protocol { .. }

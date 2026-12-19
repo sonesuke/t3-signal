@@ -1662,3 +1662,226 @@ async fn reflected_bearer_token_in_session_id_and_receipt_ack_is_redacted() {
     assert!(!receipt.ack.delivery.contains(TEST_TOKEN));
     assert!(receipt.ack.message_id.contains("<redacted>"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn req_t3_05_concurrent_session_downgrade_stops_in_flight_delivery_without_sending() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.set_caller_modes(RuntimeMode::Auto, InteractionMode::Default);
+    server.add_thread(FakeThread::writable(
+        "T-A",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.add_thread(FakeThread::writable(
+        "T-B",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    // Delivery B's first send expires session 1 and downgrades caller modes to approval-required.
+    server.push_send_behaviors([
+        SendBehavior::ExpireSessionAndSetCallerModes {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+        },
+        SendBehavior::AcceptJson,
+    ]);
+
+    let entered_read_a = Arc::new(Notify::new());
+    let release_read_a = Arc::new(Notify::new());
+    server.pause_next_read_for(
+        "T-A",
+        Arc::clone(&entered_read_a),
+        Arc::clone(&release_read_a),
+    );
+
+    let adapter = Arc::new(adapter_for(&server, None));
+    let (_subs_a, delivery_a) = make_delivery(Source::Github, "owner/repo", "T-A");
+    let (_subs_b, delivery_b) = make_delivery(Source::Github, "owner/repo", "T-B");
+
+    // Start delivery A and wait until it is inside session 1's t3_thread_read("T-A").
+    let adapter_a = Arc::clone(&adapter);
+    let delivery_a_clone = delivery_a.clone();
+    let task_a = tokio::spawn(async move {
+        let mut stderr_a = Vec::new();
+        let res = adapter_a.deliver(&delivery_a_clone, &mut stderr_a).await;
+        (res, stderr_a)
+    });
+    entered_read_a.notified().await;
+
+    // Run concurrent delivery B on the same adapter: hits 404 + downgrade -> initializes session 2
+    // and fails with ModesExceedDaemon.
+    let mut stderr_b = Vec::new();
+    let err_b = adapter
+        .deliver(&delivery_b, &mut stderr_b)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_b, T3CodeError::ModesExceedDaemon { .. }));
+    assert_eq!(
+        String::from_utf8(stderr_b).unwrap(),
+        format!("{}\n", delivery_b.failure().line())
+    );
+
+    // Resume delivery A: its session 1 validation must not dispatch into downgraded session 2.
+    release_read_a.notify_one();
+    let (res_a, stderr_a) = task_a.await.unwrap();
+    let err_a = res_a.unwrap_err();
+    assert!(
+        matches!(err_a, T3CodeError::ModesExceedDaemon { .. }),
+        "expected ModesExceedDaemon after session downgrade, got {err_a:?}"
+    );
+    assert_eq!(
+        String::from_utf8(stderr_a).unwrap(),
+        format!("{}\n", delivery_a.failure().line())
+    );
+
+    // Zero t3_thread_send calls may ever be made for delivery A.
+    let sends_a: Vec<_> = server
+        .send_calls()
+        .into_iter()
+        .filter(|call| {
+            call.tool_arguments
+                .as_ref()
+                .and_then(|a| a.get("threadId"))
+                .and_then(|v| v.as_str())
+                == Some("T-A")
+        })
+        .collect();
+    assert_eq!(
+        sends_a.len(),
+        0,
+        "delivery A must not send after concurrent session expiry and caller downgrade"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_matching_event_within_byte_budget_succeeds_with_or_without_chunk_boundary() {
+    let max_bytes = 1024usize;
+    let trailing_comment_bytes = 1100usize;
+
+    for split_after_event in [false, true] {
+        let server = FakeMcpServer::start(TEST_TOKEN).await;
+        server.add_thread(FakeThread::writable(
+            "T-sse-prefix",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ));
+        server.set_default_send(SendBehavior::AcceptSseWithTrailingComment {
+            comment_bytes: trailing_comment_bytes,
+            split_after_event,
+        });
+
+        let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+            .unwrap()
+            .with_daemon_modes(ThreadModes::new(
+                RuntimeMode::Auto,
+                InteractionMode::Default,
+            ))
+            .with_initial_retry_wait(Duration::from_secs(1))
+            .with_request_timeout(None)
+            .with_max_response_bytes(max_bytes);
+        let adapter = T3CodeAdapter::new(cfg).unwrap();
+        let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-sse-prefix");
+
+        let mut stderr = Vec::new();
+        let receipt = adapter
+            .deliver(&delivery, &mut stderr)
+            .await
+            .expect("matching SSE event inside byte budget must succeed");
+        assert_eq!(receipt.delivered_thread.as_str(), "T-sse-prefix");
+        assert!(stderr.is_empty());
+        assert_eq!(
+            server.send_calls().len(),
+            1,
+            "split_after_event={split_after_event}: expected exactly 1 send"
+        );
+    }
+
+    // Overflow occurring BEFORE any matching event still returns ResponseTooLarge.
+    let server_overflow = FakeMcpServer::start(TEST_TOKEN).await;
+    server_overflow.add_thread(FakeThread::writable(
+        "T-sse-overflow",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server_overflow.set_default_send(SendBehavior::SseLeadingCommentBeforeMatch {
+        comment_bytes: trailing_comment_bytes,
+    });
+    let cfg_overflow = T3CodeConfig::new(&server_overflow.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_secs(1))
+        .with_request_timeout(None)
+        .with_max_response_bytes(max_bytes);
+    let adapter_overflow = T3CodeAdapter::new(cfg_overflow).unwrap();
+    let (_subs, delivery_ov) = make_delivery(Source::Github, "owner/repo", "T-sse-overflow");
+    let mut stderr_ov = Vec::new();
+    let err_ov = adapter_overflow
+        .deliver(&delivery_ov, &mut stderr_ov)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_ov,
+        T3CodeError::ResponseTooLarge { max_bytes: limit } if limit == max_bytes
+    ));
+    assert_eq!(server_overflow.send_calls().len(), 1 + RETRY_COUNT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_400_with_foreign_json_rpc_id_preserves_valid_session() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-400-foreign",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::Http400ForeignJsonRpcError {
+            foreign_id: 999,
+            code: -32600,
+            message: "Session not found".to_string(),
+        },
+        SendBehavior::AcceptJson,
+    ]);
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-400-foreign");
+
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert!(stderr.is_empty());
+    assert_eq!(receipt.delivered_thread.as_str(), "T-400-foreign");
+
+    let init_count = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.rpc_method.as_deref() == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 1,
+        "HTTP 400 with foreign JSON-RPC id must not invalidate a valid session"
+    );
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].session_id, sends[1].session_id);
+    assert_eq!(
+        sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"],
+        sends[1].tool_arguments.as_ref().unwrap()["clientRequestId"]
+    );
+    assert_eq!(
+        sends[1].received_at.duration_since(sends[0].received_at),
+        Duration::from_secs(1)
+    );
+}

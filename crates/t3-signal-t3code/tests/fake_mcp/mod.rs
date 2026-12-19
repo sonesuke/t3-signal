@@ -130,6 +130,22 @@ pub enum SendBehavior {
         code: i64,
         message: String,
     },
+    /// Sends a successful SSE acknowledgement followed by a large trailing comment pushing total
+    /// size past `max_response_bytes`, either in one chunk or split right after the event.
+    AcceptSseWithTrailingComment {
+        comment_bytes: usize,
+        split_after_event: bool,
+    },
+    /// Sends an SSE stream with a large leading comment BEFORE the matching event.
+    SseLeadingCommentBeforeMatch {
+        comment_bytes: usize,
+    },
+    /// Returns HTTP 400 with a JSON-RPC error carrying an explicit foreign request ID (session stays valid).
+    Http400ForeignJsonRpcError {
+        foreign_id: u64,
+        code: i64,
+        message: String,
+    },
     /// Sends a successful acknowledgement with custom server-supplied ack fields.
     AcceptWithCustomAck {
         message_id: String,
@@ -163,6 +179,7 @@ struct ServerState {
     require_session: bool,
     caller_modes: (RuntimeMode, InteractionMode),
     threads: HashMap<String, FakeThread>,
+    pause_read_once: Option<(String, Arc<Notify>, Arc<Notify>)>,
     initialized_behavior: InitializedBehavior,
     send_script: VecDeque<SendBehavior>,
     default_send: SendBehavior,
@@ -171,6 +188,11 @@ struct ServerState {
 
 enum DispatchAction {
     SingleResponse(Vec<u8>),
+    DelayedSingleResponse {
+        response: Vec<u8>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
     StreamChunked {
         status: u16,
         content_type: String,
@@ -202,6 +224,7 @@ impl FakeMcpServer {
             require_session: true,
             caller_modes: (RuntimeMode::Auto, InteractionMode::Default),
             threads: HashMap::new(),
+            pause_read_once: None,
             initialized_behavior: InitializedBehavior::Accept,
             send_script: VecDeque::new(),
             default_send: SendBehavior::AcceptJson,
@@ -244,6 +267,17 @@ impl FakeMcpServer {
 
     pub fn set_session_id_override(&self, session_id: impl Into<String>) {
         self.state.lock().unwrap().session_id_override = Some(session_id.into());
+    }
+
+    /// Pauses the next `t3_thread_read` reply for `thread_id`: notifies `entered` once the read
+    /// is received and waits for `release` before sending the HTTP response.
+    pub fn pause_next_read_for(
+        &self,
+        thread_id: impl Into<String>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    ) {
+        self.state.lock().unwrap().pause_read_once = Some((thread_id.into(), entered, release));
     }
 
     pub fn set_initialized_behavior(&self, behavior: InitializedBehavior) {
@@ -310,6 +344,16 @@ async fn handle_connection(
     let received_at = Instant::now();
     match dispatch_request(&state, req, received_at) {
         DispatchAction::SingleResponse(response) => {
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+        DispatchAction::DelayedSingleResponse {
+            response,
+            entered,
+            release,
+        } => {
+            entered.notify_waiters();
+            release.notified().await;
             let _ = stream.write_all(&response).await;
             let _ = stream.shutdown().await;
         }
@@ -543,7 +587,7 @@ fn dispatch_request(
                         .and_then(|a| a.get("threadId"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    match guard.threads.get(tid) {
+                    match guard.threads.get(tid).cloned() {
                         Some(thread) => {
                             let text = json!({
                                 "thread": {
@@ -559,7 +603,20 @@ fn dispatch_request(
                                 "hasMore": false
                             })
                             .to_string();
-                            DispatchAction::SingleResponse(tool_ok_json(id, &text))
+                            let resp = tool_ok_json(id, &text);
+                            if let Some((target_tid, entered, release)) =
+                                guard.pause_read_once.take()
+                            {
+                                if target_tid == tid {
+                                    return DispatchAction::DelayedSingleResponse {
+                                        response: resp,
+                                        entered,
+                                        release,
+                                    };
+                                }
+                                guard.pause_read_once = Some((target_tid, entered, release));
+                            }
+                            DispatchAction::SingleResponse(resp)
                         }
                         None => {
                             let text = json!({
@@ -841,6 +898,73 @@ fn dispatch_request(
                             })
                             .to_string();
                             DispatchAction::SingleResponse(tool_ok_json(id, &custom_ack))
+                        }
+                        SendBehavior::AcceptSseWithTrailingComment {
+                            comment_bytes,
+                            split_after_event,
+                        } => {
+                            let rpc = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let event = format!("event: message\ndata: {rpc}\n\n");
+                            // Include multi-byte UTF-8 characters so the budget cut may land inside one.
+                            let comment = format!(": {}\n", "é".repeat(comment_bytes / 2 + 1));
+                            let chunks = if split_after_event {
+                                vec![event.into_bytes(), comment.into_bytes()]
+                            } else {
+                                let mut combined = event.into_bytes();
+                                combined.extend_from_slice(comment.as_bytes());
+                                vec![combined]
+                            };
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks,
+                                keep_open: false,
+                            }
+                        }
+                        SendBehavior::SseLeadingCommentBeforeMatch { comment_bytes } => {
+                            let rpc = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let comment = format!(": {}\n", "é".repeat(comment_bytes / 2 + 1));
+                            let event = format!("event: message\ndata: {rpc}\n\n");
+                            let mut combined = comment.into_bytes();
+                            combined.extend_from_slice(event.as_bytes());
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![combined],
+                                keep_open: false,
+                            }
+                        }
+                        SendBehavior::Http400ForeignJsonRpcError {
+                            foreign_id,
+                            code,
+                            message,
+                        } => {
+                            let body = json!({
+                                "jsonrpc": "2.0",
+                                "id": foreign_id,
+                                "error": { "code": code, "message": message }
+                            })
+                            .to_string();
+                            DispatchAction::SingleResponse(http_response(
+                                400,
+                                "application/json",
+                                None,
+                                &body,
+                            ))
                         }
                     }
                 }
