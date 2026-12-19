@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Pinned: Determinate Nix 3.25.0 enables the `provenance` experimental feature, which adds a
+      # column to the store database that nix-community/cache-nix-action@v7 cannot merge
+      # (nix-community/cache-nix-action#372). Remove the pin once that issue is fixed.
+      - uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          source-tag: v3.24.5
+
+      # Cache the Nix store (the `ci` devShell closure) so `nix develop .#ci` does not re-download it every run.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+
+      - name: Check Nix files
+        run: |
+          nix develop .#ci --accept-flake-config --command nixfmt --check flake.nix
+          nix develop .#ci --accept-flake-config --command statix check
+          nix develop .#ci --accept-flake-config --command deadnix --fail
+
+      - name: Check GitHub Actions workflows
+        run: nix develop .#ci --accept-flake-config --command actionlint
+
+      - name: Check OpenTofu files
+        run: |
+          nix develop .#ci --accept-flake-config --command tofu fmt -check -recursive bootstrap
+          nix develop .#ci --accept-flake-config --command tflint --chdir=bootstrap
