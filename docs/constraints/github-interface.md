@@ -45,7 +45,7 @@ GitHub exposes a change to an external program as a webhook delivery and through
 - REQ-GH-02: The event kind of a webhook delivery is read from its `X-GitHub-Event` header and the `action` key of its payload.
 - REQ-GH-03: Each webhook delivery is answered with a 2XX status within 10 seconds of its receipt.
 - REQ-GH-04: A webhook delivery whose `X-GitHub-Delivery` value was already received is not processed twice.
-- REQ-GH-05: The daemon does not rely on GitHub to redeliver a webhook delivery that failed; a failed delivery reaches the daemon only through a redelivery.
+- REQ-GH-05: The daemon does not rely on GitHub to redeliver a webhook delivery that failed: GitHub redelivers a failed delivery only when asked manually or through the REST API.
 - REQ-GH-06: The endpoint that receives webhook deliveries is an HTTPS endpoint whose certificate passes GitHub's SSL verification.
 - REQ-GH-07: Every REST API request carries, in its `Authorization` header, a token GitHub accepts for that endpoint: a fine-grained personal access token with the endpoint's permissions, or a GitHub App installation access token.
 - REQ-GH-08: A GitHub App installation access token is used only within 1 hour of its generation.

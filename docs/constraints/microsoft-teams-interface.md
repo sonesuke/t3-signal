@@ -41,7 +41,7 @@ Microsoft Teams exposes its changes to an external program through Microsoft Gra
 ## Requirements
 
 - REQ-TEAMS-01: The validation request to `notificationUrl` and to `lifecycleNotificationUrl` is answered within 10 seconds with HTTP 200 OK, content type `text/plain`, and the URL-decoded validation token as plain text.
-- REQ-TEAMS-02: Each change notification is answered with a 2xx status within 3 seconds; one that is not processed within that window is queued and answered with 202 Accepted, or answered with a 5xx status.
+- REQ-TEAMS-02: Each change notification is answered within 3 seconds: with 200 OK when it is processed within that window, with 202 Accepted after it is queued for later processing, or with a 5xx class code so that Microsoft Graph retries it.
 - REQ-TEAMS-03: A change notification is accepted only if its `clientState` equals the `clientState` of its `subscriptionId`.
 - REQ-TEAMS-04: Each subscription is renewed before its `expirationDateTime`, and a `reauthorizationRequired` lifecycle notification is followed by the reauthorization of its subscription.
 - REQ-TEAMS-05: An access token is obtained with the client credentials flow, carries the application permission of the subscribed resource (`ChannelMessage.Read.All` for channel messages), and is replaced before it expires.
