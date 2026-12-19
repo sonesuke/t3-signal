@@ -1,12 +1,20 @@
 {
   description = "t3-signal development environment";
 
+  # okfq is not in nixpkgs; it comes from its own flake (pinned to a release tag). Its release binary cache is
+  # declared here so that `nix develop` substitutes the prebuilt closure instead of building it from source.
+  nixConfig = {
+    extra-substituters = [ "https://github.com/sonesuke/okfq/releases/download/cache/" ];
+    extra-trusted-public-keys = [ "okfq-1:CIOttg5xfrFK9KdYg2nTh6Ag/wpZuNwZkq2kVxBNvmg=" ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    okfq.url = "github:sonesuke/okfq/v0.1.0";
   };
 
   outputs =
-    { nixpkgs, ... }:
+    { nixpkgs, okfq, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -27,14 +35,15 @@
             deadnix
             actionlint
           ];
+          shellPackages = ciPackages ++ [ okfq.packages.${pkgs.stdenv.hostPlatform.system}.okfq ];
         in
         {
           ci = pkgs.mkShell {
-            packages = ciPackages;
+            packages = shellPackages;
           };
 
           default = pkgs.mkShell {
-            packages = ciPackages;
+            packages = shellPackages;
           };
         }
       );
