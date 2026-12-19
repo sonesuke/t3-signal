@@ -4,7 +4,6 @@ use std::env;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::detect::DEFAULT_MAX_REMEMBERED_MESSAGE_IDS;
 use crate::error::ConfigError;
 
 /// Environment variable supplying the `host:port` address the AWS SNS HTTP endpoint listens on.
@@ -110,8 +109,6 @@ pub struct SnsConfig {
     max_http_body_bytes: usize,
     /// Maximum number of signing certificates retained in the cache.
     cert_cache_capacity: usize,
-    /// Maximum number of accepted `MessageId`s retained for deduplication (`0` = unbounded).
-    max_remembered_message_ids: usize,
 }
 
 impl Default for SnsConfig {
@@ -121,7 +118,6 @@ impl Default for SnsConfig {
             outbound_http_timeout: DEFAULT_OUTBOUND_HTTP_TIMEOUT,
             max_http_body_bytes: MAX_HTTP_BODY_BYTES,
             cert_cache_capacity: DEFAULT_CERT_CACHE_CAPACITY,
-            max_remembered_message_ids: DEFAULT_MAX_REMEMBERED_MESSAGE_IDS,
         }
     }
 }
@@ -171,13 +167,6 @@ impl SnsConfig {
         self
     }
 
-    /// Sets the maximum number of accepted `MessageId`s remembered (`0` disables eviction).
-    #[must_use]
-    pub fn with_max_remembered_message_ids(mut self, max: usize) -> Self {
-        self.max_remembered_message_ids = max;
-        self
-    }
-
     /// The per-delivery processing timeout.
     #[must_use]
     pub const fn response_timeout(&self) -> Duration {
@@ -200,11 +189,5 @@ impl SnsConfig {
     #[must_use]
     pub const fn cert_cache_capacity(&self) -> usize {
         self.cert_cache_capacity
-    }
-
-    /// The maximum number of remembered accepted `MessageId`s.
-    #[must_use]
-    pub const fn max_remembered_message_ids(&self) -> usize {
-        self.max_remembered_message_ids
     }
 }

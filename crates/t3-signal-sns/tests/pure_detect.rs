@@ -519,3 +519,50 @@ fn pure_header_consistency_and_config_validation() {
             .is_ok()
     );
 }
+
+#[test]
+fn req_sns_05_accepted_message_id_stays_duplicate_after_many_later_messages_with_default_config() {
+    // The daemon builds its state from the default configuration; it must not bound the
+    // number of remembered MessageIds.
+    let _config = SnsConfig::default();
+    let subscribed = BTreeSet::from([topic_target(TOPIC_A)]);
+    let mut state = SnsState::new();
+    let notification = |id: &str| {
+        let SnsMessage::Notification(n) =
+            make_notification(TOPIC_A, id, Some("subject"), "body", BTreeMap::new())
+        else {
+            unreachable!();
+        };
+        n
+    };
+
+    let first = notification("first-id");
+    let outcome = state
+        .accept_notification(&first, &subscribed, now_timestamp())
+        .expect("first notification accepted");
+    assert!(matches!(outcome, NotificationOutcome::Accepted(_)));
+
+    for i in 0..100_000 {
+        let later = notification(&format!("later-id-{i}"));
+        let outcome = state
+            .accept_notification(&later, &subscribed, now_timestamp())
+            .expect("distinct notification accepted");
+        assert!(matches!(outcome, NotificationOutcome::Accepted(_)));
+    }
+
+    let retry = state
+        .accept_notification(&first, &subscribed, now_timestamp())
+        .expect("retry handled as duplicate");
+    assert_eq!(
+        retry,
+        NotificationOutcome::Duplicate {
+            message_id: "first-id".to_string()
+        }
+    );
+
+    let fresh = notification("fresh-id");
+    let outcome = state
+        .accept_notification(&fresh, &subscribed, now_timestamp())
+        .expect("fresh notification accepted");
+    assert!(matches!(outcome, NotificationOutcome::Accepted(_)));
+}

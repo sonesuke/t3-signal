@@ -33,9 +33,8 @@ pub use config::{
     SnsConfig, listen_addr_from_env, listen_addr_from_env_with, parse_listen_addr,
 };
 pub use detect::{
-    CONFIRMATION_TOKEN_TTL_SECS, DEFAULT_MAX_REMEMBERED_MESSAGE_IDS,
-    MAX_NOTIFICATION_PAYLOAD_BYTES, NotificationOutcome, SnsState, build_string_to_sign,
-    check_confirmation_freshness, check_topic_subscribed, is_amazon_sns_host,
+    CONFIRMATION_TOKEN_TTL_SECS, MAX_NOTIFICATION_PAYLOAD_BYTES, NotificationOutcome, SnsState,
+    build_string_to_sign, check_confirmation_freshness, check_topic_subscribed, is_amazon_sns_host,
     notification_payload_bytes, notification_summary, notification_to_change, parse_sns_timestamp,
     subscribed_sns_topics, validate_signing_cert_url, validate_subscribe_url,
     verify_signature_with_pem,

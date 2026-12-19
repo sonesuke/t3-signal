@@ -4,7 +4,7 @@
 //! does not touch the file system, the network, the environment, the clock, or shared mutable
 //! state. The receipt time is passed in as a [`UtcTimestamp`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -33,9 +33,6 @@ pub const CONFIRMATION_TOKEN_TTL_SECS: u64 = 2 * 24 * 60 * 60;
 /// (2 MiB) on the wire JSON body so any payload up to 256 KiB is accepted even with JSON escaping
 /// and envelope overhead.
 pub const MAX_NOTIFICATION_PAYLOAD_BYTES: usize = 262_144;
-
-/// Default upper bound on remembered accepted `MessageId`s for deduplication (`REQ-SNS-05`).
-pub const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS: usize = 100_000;
 
 /// Returns whether `host` is an Amazon SNS hostname on an AWS domain
 /// (`sns.<region>.amazonaws.com` or `sns.<region>.amazonaws.com.cn`), where `<region>` has the
@@ -568,6 +565,9 @@ impl NotificationOutcome {
 /// Pure state held by SNS change detection: already-accepted `MessageId`s for retry
 /// deduplication (`REQ-SNS-05`).
 ///
+/// Every accepted `MessageId` is remembered for the lifetime of the state (the daemon process);
+/// there is no count limit and no eviction. Only the IDs are retained, never message bodies.
+///
 /// `Notification` acceptance is not gated on local confirmation state because Amazon SNS only
 /// delivers `Notification`s for confirmed subscriptions; a cryptographically verified
 /// `Notification` for a subscribed `TopicArn` is itself proof that the subscription is confirmed,
@@ -575,8 +575,6 @@ impl NotificationOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnsState {
     accepted_message_ids: BTreeSet<String>,
-    accepted_order: VecDeque<String>,
-    max_remembered_message_ids: usize,
 }
 
 impl Default for SnsState {
@@ -589,17 +587,8 @@ impl SnsState {
     /// Creates an empty state with no accepted `MessageId`s.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_max_remembered_message_ids(DEFAULT_MAX_REMEMBERED_MESSAGE_IDS)
-    }
-
-    /// Creates an empty state remembering at most `max_remembered_message_ids` accepted
-    /// `MessageId`s (FIFO eviction when full; `0` disables eviction).
-    #[must_use]
-    pub fn with_max_remembered_message_ids(max_remembered_message_ids: usize) -> Self {
         Self {
             accepted_message_ids: BTreeSet::new(),
-            accepted_order: VecDeque::new(),
-            max_remembered_message_ids,
         }
     }
 
@@ -611,16 +600,6 @@ impl SnsState {
 
     /// Records `message_id` as accepted (`REQ-SNS-05`).
     pub fn record_accepted_message_id(&mut self, message_id: String) {
-        if self.accepted_message_ids.contains(&message_id) {
-            return;
-        }
-        if self.max_remembered_message_ids > 0
-            && self.accepted_message_ids.len() >= self.max_remembered_message_ids
-            && let Some(oldest) = self.accepted_order.pop_front()
-        {
-            self.accepted_message_ids.remove(&oldest);
-        }
-        self.accepted_order.push_back(message_id.clone());
         self.accepted_message_ids.insert(message_id);
     }
 

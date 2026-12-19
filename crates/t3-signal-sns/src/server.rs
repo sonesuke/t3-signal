@@ -262,7 +262,6 @@ impl SnsServer {
         let local_addr = listener
             .local_addr()
             .map_err(|source| ConfigError::BindFailed { addr, source })?;
-        let max_remembered = config.max_remembered_message_ids();
         let cert_cache_cap = config.cert_cache_capacity();
         let app_state = Arc::new(AppState {
             config,
@@ -270,7 +269,7 @@ impl SnsServer {
             http_client,
             clock,
             cert_cache: Mutex::new(CertCache::new(cert_cache_cap)),
-            sns_state: Mutex::new(SnsState::with_max_remembered_message_ids(max_remembered)),
+            sns_state: Mutex::new(SnsState::new()),
             change_tx,
         });
         let router = Router::new()
