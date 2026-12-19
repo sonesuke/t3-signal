@@ -1,0 +1,234 @@
+//! Serial REST polling. Use one adapter for all repositories sharing a credential.
+//! Each target keeps its own validator and event history for the life of the adapter.
+
+mod detection;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub use detection::DetectionError;
+use detection::{History, Response};
+use t3_signal_core::{Change, Target, UtcTimestamp};
+use ureq::http::{HeaderMap, HeaderValue};
+
+const INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("T3_SIGNAL_GITHUB_TOKEN must contain a fine-grained personal access token")]
+    Token,
+    #[error("expected an owner/repo target")]
+    Target,
+    #[error("GitHub transport failed")]
+    Transport(#[from] ureq::Error),
+    #[error("GitHub returned HTTP {0}")]
+    Status(u16),
+    #[error("missing or malformed GitHub header: {0}")]
+    Header(&'static str),
+    #[error("invalid GitHub events response")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Detection(#[from] DetectionError),
+    #[error("system time precedes the Unix epoch")]
+    Clock(#[from] std::time::SystemTimeError),
+}
+
+trait Clock: Send {
+    fn elapsed(&self) -> Duration;
+    fn utc(&self) -> Result<u64, Error>;
+    fn sleep(&self, delay: Duration);
+}
+
+impl Clock for Instant {
+    fn elapsed(&self) -> Duration {
+        Instant::elapsed(self)
+    }
+
+    fn utc(&self) -> Result<u64, Error> {
+        Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+    }
+
+    fn sleep(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
+#[derive(Default)]
+struct Repository {
+    history: History,
+    next: Duration,
+}
+
+pub struct Adapter {
+    http: ureq::Agent,
+    authorization: HeaderValue,
+    base: String,
+    clock: Box<dyn Clock>,
+    resume: Duration,
+    repositories: BTreeMap<Target, Repository>,
+}
+
+impl Adapter {
+    /// Supply a fine-grained PAT with read access to repository metadata.
+    pub fn from_env() -> Result<Self, Error> {
+        let token = std::env::var("T3_SIGNAL_GITHUB_TOKEN").map_err(|_| Error::Token)?;
+        Self::new(
+            &token,
+            "https://api.github.com".into(),
+            Box::new(Instant::now()),
+        )
+    }
+
+    fn new(token: &str, base: String, clock: Box<dyn Clock>) -> Result<Self, Error> {
+        if token.is_empty() || token.contains(char::is_whitespace) {
+            return Err(Error::Token);
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
+        authorization.set_sensitive(true);
+        // Use the CI toolchain's C compiler and keep the provider local to this client.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(provider.into())
+            .build();
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .user_agent("t3-signal")
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build();
+        Ok(Self {
+            http: ureq::Agent::new_with_config(config),
+            authorization,
+            base,
+            clock,
+            resume: Duration::ZERO,
+            repositories: BTreeMap::new(),
+        })
+    }
+
+    /// Visit the current targets every minute until the caller returns None.
+    /// A failed poll leaves the last valid snapshot intact for the next round.
+    pub fn run(
+        &mut self,
+        mut targets: impl FnMut() -> Option<Vec<Target>>,
+        mut report: impl FnMut(&Target, Result<Vec<Change>, Error>),
+    ) {
+        while let Some(round) = targets() {
+            for target in round {
+                report(&target, self.poll(&target));
+            }
+            self.clock.sleep(INTERVAL);
+        }
+    }
+
+    /// One non-waiting scheduling decision. Returns no changes when a wait is still
+    /// in force. The HTTP request itself is synchronous and bounded by a timeout.
+    pub fn poll(&mut self, target: &Target) -> Result<Vec<Change>, Error> {
+        let name = target.as_str();
+        let (owner, repo) = name.split_once('/').ok_or(Error::Target)?;
+        for part in [owner, repo] {
+            if matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                return Err(Error::Target);
+            }
+        }
+        let repository = self.repositories.entry(target.clone()).or_default();
+        let now = self.clock.elapsed();
+        if now < self.resume.max(repository.next) {
+            return Ok(Vec::new());
+        }
+        let mut request = self
+            .http
+            .get(format!("{}/repos/{name}/events?per_page=100", self.base))
+            .header("Authorization", self.authorization.clone())
+            .header("Accept", "application/vnd.github+json");
+        if let Some(etag) = &repository.history.etag {
+            request = request.header("If-None-Match", etag);
+        }
+        repository.next = now.saturating_add(INTERVAL);
+        let mut response = request.call()?;
+        let received = self.clock.elapsed();
+        let status = response.status().as_u16();
+        let headers = response.headers();
+        // Record the credential-wide deadline before any body or validator error.
+        let utc = self.clock.utc()?;
+        let (wait, validation) = rate_limit(headers, status, utc);
+        self.resume = received.saturating_add(wait);
+        validation?;
+        let interval = seconds(headers, "x-poll-interval")?.unwrap_or_default();
+        repository.next = received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
+        let fetched = match status {
+            304 => Response::NotModified,
+            200 => {
+                let body = response
+                    .body_mut()
+                    .with_config()
+                    .limit(16 * 1024 * 1024)
+                    .read_to_vec()?;
+                Response::Events(serde_json::from_slice(&body)?)
+            }
+            _ => return Err(Error::Status(status)),
+        };
+        let etag = response
+            .headers()
+            .get("etag")
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or(Error::Header("etag"))
+            })
+            .transpose()?;
+        let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
+        Ok(repository.history.detect(target, fetched, etag, at)?)
+    }
+}
+
+fn seconds(headers: &HeaderMap, name: &'static str) -> Result<Option<u64>, Error> {
+    headers
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or(Error::Header(name))
+        })
+        .transpose()
+}
+
+/// Apply both limits even when one header is malformed. A missing reset with
+/// exhausted quota costs one full primary window. Deadlines use monotonic time.
+fn rate_limit(headers: &HeaderMap, status: u16, utc: u64) -> (Duration, Result<(), Error>) {
+    let remaining = seconds(headers, "x-ratelimit-remaining");
+    let reset = seconds(headers, "x-ratelimit-reset");
+    let retry = seconds(headers, "retry-after");
+    let mut wait = 0;
+    if !matches!(remaining, Ok(Some(1..))) {
+        wait = match reset {
+            Ok(Some(epoch)) => epoch.saturating_sub(utc).saturating_add(1),
+            _ => 3600,
+        };
+    }
+    if matches!(status, 403 | 429) {
+        wait = wait.max(match retry {
+            Ok(Some(delay)) => delay,
+            _ => 60,
+        });
+    }
+    let validation = remaining
+        .and_then(|n| n.ok_or(Error::Header("x-ratelimit-remaining")))
+        .and_then(|_| reset?.ok_or(Error::Header("x-ratelimit-reset")))
+        .and_then(|_| retry.map(|_| ()));
+    (Duration::from_secs(wait), validation)
+}
