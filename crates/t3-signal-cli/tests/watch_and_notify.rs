@@ -345,6 +345,42 @@ fn failed_round(graph: &FakeServer) {
 }
 
 #[tokio::test]
+async fn req_watch_02_new_watch_skips_changes_from_a_failed_first_round() {
+    let f = Fixture::start(false).await;
+    let channel = teams::target();
+    let page = |id| {
+        ok(json!({
+            "@odata.deltaLink": f.graph.delta_url(id),
+            "value": [{"id": id, "body": {"content": id}}]
+        })
+        .to_string())
+    };
+    f.graph
+        .push_all([teams::token("token", 3600), page("initial")]);
+    f.command(&["subscribe", "microsoft-teams", channel.as_str(), "a"]);
+    until(|| !f.graph.graph_requests().is_empty()).await;
+    f.command(&["unsubscribe", "microsoft-teams", channel.as_str(), "a"]);
+
+    // The new watch reads the old cursor before it can establish its own baseline.
+    failed_round(&f.graph);
+    f.graph.push_all([page("observed"), page("later")]);
+    f.command(&["subscribe", "microsoft-teams", channel.as_str(), "c"]);
+    until(|| {
+        f.mcp.send_calls().iter().any(|send| {
+            send.tool_arguments.as_ref().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .contains("later")
+        })
+    })
+    .await;
+    let sends = f.mcp.send_calls();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0].tool_arguments.as_ref().unwrap()["threadId"], "c");
+    f.finish("");
+}
+
+#[tokio::test]
 async fn req_watch_05_failed_restart_retries_one_delivery() {
     let f = Fixture::start(false).await;
     let channel = teams::target();
