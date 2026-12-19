@@ -23,6 +23,7 @@ okfq deadlinks --bundle docs
 
 ## Documentation
 
+- [docs/index.md](docs/index.md) — the OKF v0.3 bundle root of the `docs/` specification.
 - [docs/rules/repository-governance.md](docs/rules/repository-governance.md) — the repository governance rule.
 - [AGENTS.md](AGENTS.md) — the repository instructions for agents (language and development conventions, trusted authors).
 
