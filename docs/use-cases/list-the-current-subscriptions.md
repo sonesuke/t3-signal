@@ -12,10 +12,10 @@ tags:
 
 ## Scenario
 
-### List the current subscriptions to see which sources it is told about
+### List the current subscriptions to decide which sources it wants to be told about and which it no longer wants to be told about
 
 - Subject: the `T3 Code thread`.
-- Purpose: to see its current subscriptions.
+- Purpose: to decide which sources it wants to be told about and which it no longer wants to be told about.
 - Starting state:
   - `daemon` is `reachable`.
   - `subscriptions` is `one or more`.
