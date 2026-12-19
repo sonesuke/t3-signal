@@ -48,4 +48,4 @@ Amazon SNS delivers a message published to a topic to a subscribed Amazon SQS qu
 - REQ-SNS-06: Every AWS API request the daemon makes (`Subscribe`, `ConfirmSubscription`, `Unsubscribe`) is an HTTPS request signed with Signature Version 4.
 - REQ-SNS-07: A confirmation token is used within two days of its `SubscriptionConfirmation`.
 - REQ-SNS-08: A `Notification` whose delivery to the queue failed is not assumed to be delivered again once the delivery policy is exhausted, or at all when it failed because of a client-side error.
-- REQ-SNS-09: A queue message is accepted whose body is the JSON document of a `Notification` up to 1,048,576 bytes, the Amazon SQS maximum supported message size up to which Amazon SNS delivers to a queue.
+- REQ-SNS-09: A queue message is accepted whose body is the JSON document of a `Notification` up to the Amazon SQS maximum supported message size, up to which Amazon SNS delivers to a queue.
