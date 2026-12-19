@@ -17,14 +17,13 @@ tags:
 - Subject: the `T3 Code thread`.
 - Purpose: to be told about a change in a source it is subscribed to.
 - Starting state:
-  - `subscriptions` is `one or more`.
-  - `source` is `github`.
+  - `subscriptions` is `subscribed, thread has no others, target has no others`.
   - `source state` is `changed`.
-  - `thread` is `accepts posts`.
+  - `post acceptance` is `accepts posts`.
+  - The key is the `T3 Code thread`'s own thread id, `github`, and a non-empty target.
 - Steps:
   1. The daemon runs `watch-and-notify`; it takes no arguments.
 - Expected end state:
   - `source state` is `unchanged`.
-  - `subscriptions` is `one or more`.
-  - `source` is `github`.
-  - `thread` is `accepts posts`.
+  - `subscriptions` is `subscribed, thread has no others, target has no others`.
+  - `post acceptance` is `accepts posts`.
