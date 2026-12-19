@@ -69,8 +69,18 @@ pub enum SendBehavior {
     AcceptSse,
     /// Sends a valid chunked SSE acknowledgement and holds the TCP connection open until server drop.
     AcceptSseKeepOpen,
+    /// Sends a chunked SSE stream containing an error for `foreign_id` followed by the matching
+    /// acknowledgement, and holds the TCP connection open until server drop.
+    AcceptSseWithPrefixedForeignErrorKeepOpen {
+        foreign_id: u64,
+    },
     /// Sends a valid acknowledgement claiming a different `threadId`.
     AcceptWithThreadId(String),
+    /// Returns an HTTP redirect (for example 307 or 308) with a `Location` header.
+    Redirect {
+        status: u16,
+        location: String,
+    },
     ToolError {
         code: Option<String>,
         message: String,
@@ -100,6 +110,11 @@ pub enum SendBehavior {
     EmptyContent,
     MalformedToolJson,
     ExpireSessionOnce,
+    /// Invalidates the active session and returns HTTP 404 carrying a JSON-RPC error envelope.
+    ExpireSessionWithJsonRpc404 {
+        code: i64,
+        message: String,
+    },
 }
 
 /// One HTTP request observed by the fake MCP server.
@@ -684,6 +699,51 @@ fn dispatch_request(
                                 "session expired",
                             ))
                         }
+                        SendBehavior::ExpireSessionWithJsonRpc404 { code, message } => {
+                            guard.active_session = Some("expired-replaced".to_string());
+                            let body = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": code, "message": message }
+                            })
+                            .to_string();
+                            DispatchAction::SingleResponse(http_response(
+                                404,
+                                "application/json",
+                                None,
+                                &body,
+                            ))
+                        }
+                        SendBehavior::AcceptSseWithPrefixedForeignErrorKeepOpen { foreign_id } => {
+                            let foreign_err = json!({
+                                "jsonrpc": "2.0",
+                                "id": foreign_id,
+                                "error": { "code": -32000, "message": "unrelated request failed" }
+                            })
+                            .to_string();
+                            let matching = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": ack_text }]
+                                }
+                            })
+                            .to_string();
+                            let sse = format!(
+                                "event: message\ndata: {foreign_err}\n\nevent: message\ndata: {matching}\n\n"
+                            );
+                            DispatchAction::StreamChunked {
+                                status: 200,
+                                content_type: "text/event-stream".to_string(),
+                                chunks: vec![sse.into_bytes()],
+                                keep_open: true,
+                            }
+                        }
+                        SendBehavior::Redirect { status, location } => {
+                            DispatchAction::SingleResponse(http_redirect_response(
+                                status, &location,
+                            ))
+                        }
                     }
                 }
                 other => {
@@ -755,6 +815,8 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -762,6 +824,17 @@ fn reason_phrase(status: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "Status",
     }
+}
+
+fn http_redirect_response(status: u16, location: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status} {}\r\n\
+         Location: {location}\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n",
+        reason_phrase(status)
+    )
+    .into_bytes()
 }
 
 fn http_response(status: u16, content_type: &str, session_id: Option<&str>, body: &str) -> Vec<u8> {

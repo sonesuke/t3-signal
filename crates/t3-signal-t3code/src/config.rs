@@ -61,13 +61,32 @@ impl BearerToken {
         Ok(header)
     }
 
+    /// Returns whether `text` contains the raw bearer token.
+    #[must_use]
+    pub(crate) fn is_present_in(&self, text: &str) -> bool {
+        !self.0.is_empty() && text.contains(&self.0)
+    }
+
     /// Replaces any occurrence of the bearer token in `text` with `<redacted>`.
     #[must_use]
     pub(crate) fn redact(&self, text: &str) -> String {
-        if self.0.is_empty() || !text.contains(&self.0) {
+        if !self.is_present_in(text) {
             return text.to_string();
         }
         text.replace(&self.0, "<redacted>")
+    }
+
+    /// Replaces any occurrence of the bearer token inside a [`t3_signal_core::ThreadId`].
+    #[must_use]
+    pub(crate) fn redact_thread_id(
+        &self,
+        thread: t3_signal_core::ThreadId,
+    ) -> t3_signal_core::ThreadId {
+        if !self.is_present_in(thread.as_str()) {
+            return thread;
+        }
+        let sanitized = self.redact(thread.as_str());
+        t3_signal_core::ThreadId::new(sanitized).unwrap_or(thread)
     }
 }
 

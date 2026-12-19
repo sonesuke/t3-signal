@@ -67,7 +67,9 @@ pub(crate) struct McpClient {
 
 impl McpClient {
     pub(crate) fn new(config: &T3CodeConfig) -> Result<Self, ConfigError> {
-        let mut builder = reqwest::Client::builder().pool_idle_timeout(None);
+        let mut builder = reqwest::Client::builder()
+            .pool_idle_timeout(None)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(timeout) = config.request_timeout {
             builder = builder.timeout(timeout);
         }
@@ -131,16 +133,24 @@ impl McpClient {
                 ),
             }));
         }
-        let parent_thread_id =
-            match payload.thread.parent_thread_id {
-                Some(parent) if !parent.is_empty() => Some(ThreadId::new(parent).map_err(
-                    |_| T3CodeError::InvalidToolPayload {
+        let parent_thread_id = match payload.thread.parent_thread_id {
+            Some(parent) if !parent.is_empty() => {
+                if self.bearer_token.is_present_in(&parent) {
+                    return Err(T3CodeError::InvalidToolPayload {
+                        tool: "t3_thread_read",
+                        detail: "response thread.parentThreadId contained redacted credential"
+                            .to_string(),
+                    });
+                }
+                Some(
+                    ThreadId::new(parent).map_err(|_| T3CodeError::InvalidToolPayload {
                         tool: "t3_thread_read",
                         detail: "response thread.parentThreadId was empty".to_string(),
-                    },
-                )?),
-                _ => None,
-            };
+                    })?,
+                )
+            }
+            _ => None,
+        };
         Ok(ThreadInfo {
             thread_id: parsed_thread_id,
             modes: ThreadModes::new(payload.thread.runtime_mode, payload.thread.interaction_mode),
@@ -365,9 +375,12 @@ impl McpClient {
 
         if !status.is_success() {
             let text = read_body_bounded(&mut resp, self.max_response_bytes).await?;
-            // T3 Code may return HTTP 400 with a JSON-RPC error object (for example missing
-            // `Mcp-Session-Id`). Surface the JSON-RPC error when present; otherwise HTTP status.
-            if let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(&text)
+            // Per MCP Streamable HTTP, HTTP 404 signals session expiration regardless of whether
+            // the body contains a JSON-RPC error envelope; preserve HttpStatus { status: 404 } so
+            // `call_tool` always invalidates the cached session. For other non-success codes (such
+            // as HTTP 400 with a JSON-RPC error object), surface the JSON-RPC error when present.
+            if status != reqwest::StatusCode::NOT_FOUND
+                && let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(&text)
                 && let Some(err) = rpc.error
             {
                 return Err(self.redact_error(T3CodeError::JsonRpc {
@@ -665,9 +678,10 @@ fn process_sse_line(
                 serde_json::from_str(&payload).map_err(|err| T3CodeError::Protocol {
                     detail: format!("malformed JSON-RPC event in SSE stream: {err}"),
                 })?;
-            if parsed.id.as_ref().and_then(Value::as_u64) == Some(expected_id)
-                || parsed.error.is_some()
-            {
+            let matches_id = parsed.id.as_ref().and_then(Value::as_u64) == Some(expected_id);
+            let is_idless_error =
+                parsed.error.is_some() && parsed.id.as_ref().is_none_or(Value::is_null);
+            if matches_id || is_idless_error {
                 return Ok(Some(parsed));
             }
             if candidate.is_none() {

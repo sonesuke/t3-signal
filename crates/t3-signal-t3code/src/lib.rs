@@ -130,30 +130,32 @@ impl T3CodeAdapter {
             let info = self.client.read_thread(&current).await?;
             if info.read_only {
                 let Some(parent) = info.parent_thread_id else {
-                    return Err(T3CodeError::ReadOnlyWithoutParent { thread: current });
+                    return Err(
+                        self.sanitize_error(T3CodeError::ReadOnlyWithoutParent { thread: current })
+                    );
                 };
                 if !visited.insert(parent.as_str().to_string()) {
-                    return Err(T3CodeError::ParentCycle {
+                    return Err(self.sanitize_error(T3CodeError::ParentCycle {
                         thread: requested.clone(),
-                    });
+                    }));
                 }
                 current = parent;
                 continue;
             }
             if !info.modes.is_within(daemon_modes) {
-                return Err(T3CodeError::ModesExceedDaemon {
+                return Err(self.sanitize_error(T3CodeError::ModesExceedDaemon {
                     thread: current,
                     thread_modes: info.modes,
                     daemon_modes,
-                });
+                }));
             }
             return Ok(current);
         }
 
-        Err(T3CodeError::ParentDepthExceeded {
+        Err(self.sanitize_error(T3CodeError::ParentDepthExceeded {
             thread: requested.clone(),
             max_hops: MAX_PARENT_HOPS,
-        })
+        }))
     }
 
     /// Delivers one notification to its T3 Code thread, owning retries and failure recording
@@ -209,11 +211,11 @@ impl T3CodeAdapter {
                     if let Some(previous) = &dispatched_target
                         && previous != &resolved
                     {
-                        let err = T3CodeError::TargetChangedOnRetry {
+                        let err = self.sanitize_error(T3CodeError::TargetChangedOnRetry {
                             requested: delivery.thread.clone(),
                             previous: previous.clone(),
                             current: resolved,
-                        };
+                        });
                         return Err(record_failure(delivery, stderr, err));
                     }
                     resolved
@@ -258,6 +260,42 @@ impl T3CodeAdapter {
             }
         }
     }
+    fn sanitize_error(&self, err: T3CodeError) -> T3CodeError {
+        let token = &self.config.bearer_token;
+        match err {
+            T3CodeError::ModesExceedDaemon {
+                thread,
+                thread_modes,
+                daemon_modes,
+            } => T3CodeError::ModesExceedDaemon {
+                thread: token.redact_thread_id(thread),
+                thread_modes,
+                daemon_modes,
+            },
+            T3CodeError::ReadOnlyWithoutParent { thread } => T3CodeError::ReadOnlyWithoutParent {
+                thread: token.redact_thread_id(thread),
+            },
+            T3CodeError::ParentCycle { thread } => T3CodeError::ParentCycle {
+                thread: token.redact_thread_id(thread),
+            },
+            T3CodeError::ParentDepthExceeded { thread, max_hops } => {
+                T3CodeError::ParentDepthExceeded {
+                    thread: token.redact_thread_id(thread),
+                    max_hops,
+                }
+            }
+            T3CodeError::TargetChangedOnRetry {
+                requested,
+                previous,
+                current,
+            } => T3CodeError::TargetChangedOnRetry {
+                requested: token.redact_thread_id(requested),
+                previous: token.redact_thread_id(previous),
+                current: token.redact_thread_id(current),
+            },
+            other => other,
+        }
+    }
 }
 
 fn record_failure(delivery: &Delivery, stderr: &mut impl Write, err: T3CodeError) -> T3CodeError {
@@ -275,4 +313,52 @@ fn utf16_len(value: &str) -> usize {
         .chars()
         .map(char::len_utf16)
         .fold(0usize, usize::saturating_add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_error_redacts_token_in_all_routing_error_variants() {
+        let secret = "secret-routing-token-98765";
+        let cfg = T3CodeConfig::new("http://127.0.0.1:3773/mcp", secret).unwrap();
+        let adapter = T3CodeAdapter::new(cfg).unwrap();
+        let tainted = ThreadId::new(format!("parent-{secret}")).unwrap();
+        let clean = ThreadId::new("T-clean").unwrap();
+        let modes = ThreadModes::new(RuntimeMode::FullAccess, InteractionMode::Default);
+        let limit = ThreadModes::new(RuntimeMode::Auto, InteractionMode::Default);
+
+        let variants = [
+            T3CodeError::ModesExceedDaemon {
+                thread: tainted.clone(),
+                thread_modes: modes,
+                daemon_modes: limit,
+            },
+            T3CodeError::ReadOnlyWithoutParent {
+                thread: tainted.clone(),
+            },
+            T3CodeError::ParentCycle {
+                thread: tainted.clone(),
+            },
+            T3CodeError::ParentDepthExceeded {
+                thread: tainted.clone(),
+                max_hops: MAX_PARENT_HOPS,
+            },
+            T3CodeError::TargetChangedOnRetry {
+                requested: clean.clone(),
+                previous: clean,
+                current: tainted,
+            },
+        ];
+
+        for variant in variants {
+            let sanitized = adapter.sanitize_error(variant);
+            let display = format!("{sanitized}");
+            let debug = format!("{sanitized:?}");
+            assert!(!display.contains(secret), "Display leaked token: {display}");
+            assert!(!debug.contains(secret), "Debug leaked token: {debug}");
+            assert!(display.contains("<redacted>"));
+        }
+    }
 }

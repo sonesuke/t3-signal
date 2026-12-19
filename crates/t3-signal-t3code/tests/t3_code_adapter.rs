@@ -1250,3 +1250,212 @@ async fn untrusted_mcp_responses_return_named_errors_without_panicking_or_leakin
     ));
     assert_eq!(server.send_calls().len(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn req_watch_05_http_redirects_are_not_followed_and_respect_retry_budget() {
+    for status in [307u16, 308u16] {
+        let server = FakeMcpServer::start(TEST_TOKEN).await;
+        server.add_thread(FakeThread::writable(
+            "T-redir",
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ));
+        server.set_default_send(SendBehavior::Redirect {
+            status,
+            location: "/mcp".to_string(),
+        });
+
+        let adapter = adapter_for(
+            &server,
+            Some(ThreadModes::new(
+                RuntimeMode::Auto,
+                InteractionMode::Default,
+            )),
+        );
+        let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-redir");
+        let mut stderr = Vec::new();
+        let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+        assert!(
+            matches!(err, T3CodeError::HttpStatus { status: code, .. } if code == status),
+            "status {status}: got {err:?}"
+        );
+
+        let sends = server.send_calls();
+        assert_eq!(
+            sends.len(),
+            1 + RETRY_COUNT,
+            "HTTP {status} must not be followed automatically; expected 4 total sends"
+        );
+        let observed_waits: Vec<Duration> = sends
+            .windows(2)
+            .map(|pair| pair[1].received_at.duration_since(pair[0].received_at))
+            .collect();
+        assert_eq!(observed_waits, retry_waits(Duration::from_secs(1)));
+
+        let first_id = sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"]
+            .as_str()
+            .unwrap();
+        assert!(!first_id.is_empty());
+        for call in &sends[1..] {
+            assert_eq!(
+                call.tool_arguments.as_ref().unwrap()["clientRequestId"]
+                    .as_str()
+                    .unwrap(),
+                first_id
+            );
+        }
+
+        let stderr_text = String::from_utf8(stderr).unwrap();
+        assert_eq!(stderr_text.lines().count(), 1);
+        assert_eq!(stderr_text, format!("{}\n", delivery.failure().line()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_404_with_json_rpc_error_invalidates_session_for_next_scheduled_attempt() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-404-rpc",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.push_send_behaviors([
+        SendBehavior::ExpireSessionWithJsonRpc404 {
+            code: -32001,
+            message: "Session not found".to_string(),
+        },
+        SendBehavior::AcceptJson,
+    ]);
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-404-rpc");
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert!(stderr.is_empty());
+    assert_eq!(receipt.delivered_thread.as_str(), "T-404-rpc");
+
+    let init_count = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.rpc_method.as_deref() == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 2,
+        "HTTP 404 must trigger a fresh initialize handshake"
+    );
+
+    let sends = server.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(
+        sends[1].received_at.duration_since(sends[0].received_at),
+        Duration::from_secs(1)
+    );
+    assert_ne!(
+        sends[0].session_id, sends[1].session_id,
+        "retry must use the refreshed Mcp-Session-Id"
+    );
+    assert_eq!(
+        sends[0].tool_arguments.as_ref().unwrap()["clientRequestId"],
+        sends[1].tool_arguments.as_ref().unwrap()["clientRequestId"]
+    );
+}
+
+#[tokio::test]
+async fn sse_ignores_foreign_request_id_error_before_matching_acknowledgement() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    server.add_thread(FakeThread::writable(
+        "T-sse-foreign",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+    ));
+    server.set_default_send(SendBehavior::AcceptSseWithPrefixedForeignErrorKeepOpen {
+        foreign_id: 999,
+    });
+
+    let cfg = T3CodeConfig::new(&server.url(), TEST_TOKEN)
+        .unwrap()
+        .with_daemon_modes(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        ))
+        .with_initial_retry_wait(Duration::from_millis(50))
+        .with_request_timeout(Some(Duration::from_millis(500)));
+    let adapter = T3CodeAdapter::new(cfg).unwrap();
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-sse-foreign");
+
+    let mut stderr = Vec::new();
+    let receipt = adapter.deliver(&delivery, &mut stderr).await.unwrap();
+    assert_eq!(receipt.delivered_thread.as_str(), "T-sse-foreign");
+    assert!(stderr.is_empty());
+    assert_eq!(
+        server.send_calls().len(),
+        1,
+        "foreign SSE error event must be ignored while waiting for the matching acknowledgement"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reflected_bearer_token_in_parent_thread_id_is_rejected_without_leaking() {
+    let server = FakeMcpServer::start(TEST_TOKEN).await;
+    // Register a full-access parent whose ID is the bearer token, referenced by a readOnly child.
+    server.add_thread(FakeThread::writable(
+        TEST_TOKEN,
+        RuntimeMode::FullAccess,
+        InteractionMode::Default,
+    ));
+    server.add_thread(FakeThread::read_only(
+        "T-ro-secret-parent",
+        RuntimeMode::Auto,
+        InteractionMode::Default,
+        Some(TEST_TOKEN),
+    ));
+
+    let adapter = adapter_for(
+        &server,
+        Some(ThreadModes::new(
+            RuntimeMode::Auto,
+            InteractionMode::Default,
+        )),
+    );
+    let (_subs, delivery) = make_delivery(Source::Github, "owner/repo", "T-ro-secret-parent");
+    let mut stderr = Vec::new();
+    let err = adapter.deliver(&delivery, &mut stderr).await.unwrap_err();
+
+    assert_eq!(server.send_calls().len(), 0);
+    assert!(matches!(
+        err,
+        T3CodeError::InvalidToolPayload {
+            tool: "t3_thread_read",
+            ..
+        }
+    ));
+    let display = format!("{err}");
+    let debug = format!("{err:?}");
+    assert!(
+        !display.contains(TEST_TOKEN),
+        "Display leaked token: {display}"
+    );
+    assert!(!debug.contains(TEST_TOKEN), "Debug leaked token: {debug}");
+
+    let stderr_text = String::from_utf8(stderr).unwrap();
+    assert!(!stderr_text.contains(TEST_TOKEN));
+    assert_eq!(stderr_text, format!("{}\n", delivery.failure().line()));
+
+    // Ensure the adapter never sent a follow-up t3_thread_read using the bearer token as threadId.
+    let recorded = server.recorded_requests();
+    let read_ids: Vec<&str> = recorded
+        .iter()
+        .filter(|r| r.tool_name.as_deref() == Some("t3_thread_read"))
+        .filter_map(|r| r.tool_arguments.as_ref()?.get("threadId")?.as_str())
+        .collect();
+    assert!(
+        read_ids.iter().all(|id| *id != TEST_TOKEN),
+        "must reject reflected token in parentThreadId before traversing it"
+    );
+}
