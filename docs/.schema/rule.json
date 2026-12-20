@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "x-okf-type": "Rule",
+  "type": "object",
+  "required": ["type", "title", "description", "tags"],
+  "properties": {
+    "type": { "const": "Rule" },
+    "title": { "type": "string" },
+    "description": { "type": "string" },
+    "tags": {
+      "type": "array",
+      "minItems": 2,
+      "prefixItems": [
+        { "const": "t3-signal" },
+        { "enum": ["design-rule", "operations-rule"] }
+      ]
+    }
+  }
+}
