@@ -32,28 +32,28 @@ jobs:
 
       - name: Check Nix files
         run: |
-          nix develop .#ci --accept-flake-config --command nixfmt --check flake.nix
-          nix develop .#ci --accept-flake-config --command statix check
-          nix develop .#ci --accept-flake-config --command deadnix --fail
+          nix develop .#ci --command nixfmt --check flake.nix
+          nix develop .#ci --command statix check
+          nix develop .#ci --command deadnix --fail
 
       - name: Check GitHub Actions workflows
-        run: nix develop .#ci --accept-flake-config --command actionlint
+        run: nix develop .#ci --command actionlint
 
       - name: Check OpenTofu files
         run: |
-          nix develop .#ci --accept-flake-config --command tofu fmt -check -recursive bootstrap
-          nix develop .#ci --accept-flake-config --command tflint --chdir=bootstrap
+          nix develop .#ci --command tofu fmt -check -recursive bootstrap
+          nix develop .#ci --command tflint --chdir=bootstrap
 
       # okfq exits 1 on conformance errors or dead links and 2 on a usage error; either fails this step.
       - name: Check OKF bundle
         run: |
-          nix develop .#ci --accept-flake-config --command okfq validate --bundle docs
-          nix develop .#ci --accept-flake-config --command okfq deadlinks --bundle docs
+          nix develop .#ci --command okfq validate --bundle docs
+          nix develop .#ci --command okfq deadlinks --bundle docs
 
       # Each command runs under `run`'s default `bash -e`, so the step fails as soon as one exits non-zero.
       - name: Check Rust sources
         run: |
-          nix develop .#ci --accept-flake-config --command cargo fmt --all --check
-          nix develop .#ci --accept-flake-config --command cargo clippy --workspace --all-targets -- -D warnings
-          nix develop .#ci --accept-flake-config --command cargo test --workspace
-          nix develop .#ci --accept-flake-config --command cargo build --workspace
+          nix develop .#ci --command cargo fmt --all --check
+          nix develop .#ci --command cargo clippy --workspace --all-targets -- -D warnings
+          nix develop .#ci --command cargo test --workspace
+          nix develop .#ci --command cargo build --workspace

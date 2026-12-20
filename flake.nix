@@ -1,16 +1,9 @@
 {
   description = "t3-signal development environment";
 
-  # okfq is not in nixpkgs; it comes from its own flake (pinned to a release tag). Its release binary cache is
-  # declared here so that `nix develop` substitutes the prebuilt closure instead of building it from source.
-  nixConfig = {
-    extra-substituters = [ "https://github.com/sonesuke/okfq/releases/download/cache/" ];
-    extra-trusted-public-keys = [ "okfq-1:CIOttg5xfrFK9KdYg2nTh6Ag/wpZuNwZkq2kVxBNvmg=" ];
-  };
-
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    okfq.url = "github:sonesuke/okfq/v0.1.0";
+    okfq.url = "github:sonesuke/okfq/nixpkgs";
   };
 
   outputs =
@@ -21,7 +14,17 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ okfq.overlays.default ];
+            }
+          )
+        );
     in
     {
       packages = forAllSystems (pkgs: {
@@ -53,7 +56,7 @@
       devShells = forAllSystems (
         pkgs:
         let
-          ciPackages = with pkgs; [
+          shellPackages = with pkgs; [
             opentofu
             tflint
             nixfmt
@@ -64,8 +67,9 @@
             cargo
             clippy
             rustfmt
+            # Named through pkgs: the okfq flake input shadows the attribute of `with pkgs`.
+            pkgs.okfq
           ];
-          shellPackages = ciPackages ++ [ okfq.packages.${pkgs.stdenv.hostPlatform.system}.okfq ];
         in
         {
           ci = pkgs.mkShell {
