@@ -69,6 +69,7 @@ impl Clock for Paused {
 }
 
 const EVENT: &str = r#"[{"id":"42","type":"PushEvent","actor":{"login":"octocat"}}]"#;
+const NO_RUNS: &str = r#"{"total_count":0,"workflow_runs":[]}"#;
 
 fn target() -> Target {
     Target::new(Source::Github, "owner/repo").unwrap()
@@ -199,24 +200,31 @@ fn req_gh_11_conditional_get_preserves_history_and_uses_latest_validator() {
 
 #[test]
 fn polling_continues_after_bad_json_unexpected_status_and_bad_headers() {
+    // Each round reads the event feed, then the workflow runs listing.
     let (mut adapter, _, requests) = server(vec![
         (200, 5, "ETag: \"good\"\r\n", "[]"),
+        (200, 5, "", NO_RUNS),
         (200, 5, "ETag: \"bad\"\r\n", "{"),
+        (200, 5, "", NO_RUNS),
         (502, 5, "", ""),
+        (200, 5, "", NO_RUNS),
         (200, 5, "X-Poll-Interval: invalid\r\n", EVENT),
+        (200, 5, "", NO_RUNS),
         (200, 5, "", EVENT),
+        (200, 5, "", NO_RUNS),
     ]);
     let mut rounds = (0..5).map(|_| vec![target()]);
     let mut results = Vec::new();
     adapter.run(|| rounds.next(), |_, result| results.push(result));
-    assert!(matches!(results[1], Err(Error::Json(_))));
-    assert!(matches!(results[2], Err(Error::Status(502))));
-    assert!(matches!(results[3], Err(Error::Header("x-poll-interval"))));
-    let changes = results.pop().unwrap().unwrap();
+    assert!(matches!(results[2], Err(Error::Json(_))));
+    assert!(matches!(results[4], Err(Error::Status(502))));
+    assert!(matches!(results[6], Err(Error::Header("x-poll-interval"))));
+    assert!(results.iter().skip(1).step_by(2).all(Result::is_ok));
+    let changes = results.swap_remove(8).unwrap();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].noticed_at.unix_seconds(), 1240);
     assert!(
-        requests.collect()[4]
+        requests.collect()[8]
             .1
             .to_ascii_lowercase()
             .contains("if-none-match: \"good\"")
@@ -253,10 +261,13 @@ fn invalid_targets_cannot_change_the_request_path() {
 #[test]
 fn returning_target_starts_fresh_after_the_shared_rate_limit_expires() {
     let later = EVENT.replace("42", "43");
+    // The exhausted quota of the first event request also skips the runs listing.
     let (mut adapter, _, requests) = server(vec![
         (200, 0, "ETag: \"old\"\r\n", "[]"),
         (200, 5, "ETag: \"fresh\"\r\n", EVENT),
+        (200, 5, "", NO_RUNS),
         (200, 5, "", &later),
+        (200, 5, "", NO_RUNS),
     ]);
     // The target returns at 1120, while the credential is blocked through 1150.
     let mut rounds = [
@@ -271,14 +282,14 @@ fn returning_target_starts_fresh_after_the_shared_rate_limit_expires() {
     adapter.run(|| rounds.next(), |_, result| changes.push(result.unwrap()));
     assert_eq!(
         changes.iter().map(Vec::len).collect::<Vec<_>>(),
-        [0, 0, 0, 1]
+        [0, 0, 0, 0, 0, 0, 1, 0]
     );
-    assert_eq!(changes[3][0].summary, "PushEvent by octocat (event 43)");
+    assert_eq!(changes[6][0].summary, "PushEvent by octocat (event 43)");
     let requests = requests.collect();
     assert_eq!(requests[1].0, 1180);
     assert!(!requests[1].1.to_ascii_lowercase().contains("if-none-match"));
     assert!(
-        requests[2]
+        requests[3]
             .1
             .to_ascii_lowercase()
             .contains("if-none-match: \"fresh\"")
@@ -608,4 +619,302 @@ fn req_gh_10_401_retry_honors_rate_limits_and_does_not_bypass_waits() {
     adapter.poll(&other).unwrap();
     assert_eq!(requests.collect()[1].0, 1151);
     assert_eq!(fs::read_to_string(count_zero).unwrap(), "1");
+}
+
+fn run_json(id: u64, status: &str, conclusion: Option<&str>) -> String {
+    let conclusion = conclusion.map_or("null".to_owned(), |c| format!("\"{c}\""));
+    format!(
+        r#"{{"id":{id},"name":"Build & Verify","event":"pull_request","status":"{status}","conclusion":{conclusion},"triggering_actor":{{"login":"sonesuke"}},"actor":{{"login":"other"}},"html_url":"https://github.com/owner/repo/actions/runs/{id}"}}"#
+    )
+}
+
+fn runs(list: &[String]) -> String {
+    format!(
+        r#"{{"total_count":{},"workflow_runs":[{}]}}"#,
+        list.len(),
+        list.join(",")
+    )
+}
+
+const FAILED_JOBS: &str = r#"{"total_count":3,"jobs":[{"name":"fmt","conclusion":"success"},{"name":"test","conclusion":"failure"},{"name":"build","conclusion":"timed_out"}]}"#;
+
+#[test]
+fn req_gh_12_reads_workflow_runs_from_the_runs_listing() {
+    let (mut adapter, _, requests) = server(vec![(200, 5, "", "[]"), (200, 5, "", NO_RUNS)]);
+    let mut rounds = std::iter::once(vec![target()]);
+    let mut results = Vec::new();
+    adapter.run(|| rounds.next(), |_, result| results.push(result.unwrap()));
+    assert_eq!(results.len(), 2);
+    let requests = requests.collect();
+    assert!(
+        requests[0]
+            .1
+            .starts_with("GET /repos/owner/repo/events?per_page=100 HTTP/1.1")
+    );
+    assert!(
+        requests[1]
+            .1
+            .starts_with("GET /repos/owner/repo/actions/runs?per_page=100 HTTP/1.1")
+    );
+    assert!(
+        requests[1]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer github_pat_test\r\n")
+    );
+}
+
+#[test]
+fn req_gh_13_reports_appearance_then_completion_after_the_baseline() {
+    let baseline = runs(&[run_json(1, "in_progress", None)]);
+    let appeared = runs(&[
+        run_json(2, "queued", None),
+        run_json(1, "in_progress", None),
+    ]);
+    let completed = runs(&[
+        run_json(3, "completed", Some("success")),
+        run_json(2, "completed", Some("success")),
+        run_json(1, "in_progress", None),
+    ]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", &baseline),
+        (200, 5, "", &appeared),
+        (200, 5, "", &completed),
+    ]);
+    assert!(adapter.poll_runs(&target()).unwrap().is_empty());
+    time.sleep(INTERVAL);
+    let changes = adapter.poll_runs(&target()).unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect::<Vec<_>>(),
+        ["workflow run Build & Verify (pull_request) queued by sonesuke (run 2)"]
+    );
+    time.sleep(INTERVAL);
+    let changes = adapter.poll_runs(&target()).unwrap();
+    // Run 3 appears already completed: one change, not two.
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "workflow run Build & Verify (pull_request) completed: success by sonesuke (run 2)",
+            "workflow run Build & Verify (pull_request) completed: success by sonesuke (run 3)",
+        ]
+    );
+    assert_eq!(changes[0].noticed_at.unix_seconds(), 1120);
+    assert_eq!(
+        requests.collect().iter().map(|r| r.0).collect::<Vec<_>>(),
+        [1000, 1060, 1120]
+    );
+}
+
+#[test]
+fn req_gh_14_conclusion_without_completed_status_is_not_reported() {
+    let baseline = runs(&[run_json(1, "queued", None)]);
+    let premature = runs(&[run_json(1, "in_progress", Some("failure"))]);
+    let (mut adapter, time, requests) =
+        server(vec![(200, 5, "", &baseline), (200, 5, "", &premature)]);
+    adapter.poll_runs(&target()).unwrap();
+    time.sleep(INTERVAL);
+    assert!(adapter.poll_runs(&target()).unwrap().is_empty());
+    // No jobs listing is read for a run that is not completed.
+    assert_eq!(requests.collect().len(), 2);
+}
+
+#[test]
+fn req_gh_15_failed_run_names_jobs_from_its_jobs_listing() {
+    let baseline = runs(&[run_json(9, "in_progress", None)]);
+    let failed = runs(&[run_json(9, "completed", Some("failure"))]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", &baseline),
+        (200, 5, "", &failed),
+        (200, 5, "", FAILED_JOBS),
+    ]);
+    adapter.poll_runs(&target()).unwrap();
+    time.sleep(INTERVAL);
+    let changes = adapter.poll_runs(&target()).unwrap();
+    assert_eq!(
+        changes[0].summary,
+        "workflow run Build & Verify (pull_request) completed: failure by sonesuke (run 9); failed jobs: test, build"
+    );
+    let requests = requests.collect();
+    assert!(
+        requests[2]
+            .1
+            .starts_with("GET /repos/owner/repo/actions/runs/9/jobs?per_page=100 HTTP/1.1")
+    );
+}
+
+#[test]
+fn req_gh_15_failed_jobs_listing_leaves_the_line_without_the_suffix() {
+    let failed = runs(&[
+        run_json(12, "completed", Some("action_required")),
+        run_json(11, "completed", Some("timed_out")),
+    ]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", NO_RUNS),
+        (200, 5, "ETag: \"runs\"\r\n", &failed),
+        (502, 5, "", ""),
+        (200, 5, "", "{"),
+        (304, 5, "", ""),
+    ]);
+    adapter.poll_runs(&target()).unwrap();
+    time.sleep(INTERVAL);
+    let changes = adapter.poll_runs(&target()).unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "workflow run Build & Verify (pull_request) completed: timed_out by sonesuke (run 11)",
+            "workflow run Build & Verify (pull_request) completed: action_required by sonesuke (run 12)",
+        ]
+    );
+    // The runs listing was committed: the next poll reports nothing again.
+    time.sleep(INTERVAL);
+    assert!(adapter.poll_runs(&target()).unwrap().is_empty());
+    assert_eq!(requests.collect().len(), 5);
+}
+
+#[test]
+fn req_gh_16_returning_failed_run_reads_its_jobs_only_once() {
+    let failed = runs(&[run_json(9, "completed", Some("failure"))]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", NO_RUNS),
+        (200, 5, "", &failed),
+        (200, 5, "ETag: \"jobs\"\r\n", FAILED_JOBS),
+        (200, 5, "", NO_RUNS),
+        (200, 5, "", &failed),
+    ]);
+    let mut summaries = Vec::new();
+    for _ in 0..4 {
+        summaries.extend(
+            adapter
+                .poll_runs(&target())
+                .unwrap()
+                .into_iter()
+                .map(|change| change.summary),
+        );
+        time.sleep(INTERVAL);
+    }
+    // The run left the listing and returned: one appearance, no second
+    // completion and no second jobs request.
+    assert_eq!(
+        summaries,
+        [
+            "workflow run Build & Verify (pull_request) completed: failure by sonesuke (run 9); failed jobs: test, build",
+            "workflow run Build & Verify (pull_request) failure by sonesuke (run 9)",
+        ]
+    );
+    let requests = requests.collect();
+    let jobs: Vec<_> = requests
+        .iter()
+        .filter(|(_, request)| request.contains("/jobs"))
+        .collect();
+    assert_eq!(jobs.len(), 1);
+}
+
+#[test]
+fn req_gh_16_runs_listing_uses_its_own_validator_and_keeps_listing_on_errors() {
+    let first = runs(&[run_json(1, "queued", None)]);
+    let done = runs(&[run_json(1, "completed", Some("success"))]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "ETag: W/\"runs-one\"\r\n", &first),
+        (304, 5, "ETag: W/\"runs-two\"\r\n", ""),
+        (500, 5, "", ""),
+        (200, 5, "", "{"),
+        (200, 5, "", &done),
+    ]);
+    assert!(adapter.poll_runs(&target()).unwrap().is_empty());
+    time.sleep(INTERVAL);
+    assert!(adapter.poll_runs(&target()).unwrap().is_empty());
+    time.sleep(INTERVAL);
+    assert!(matches!(
+        adapter.poll_runs(&target()),
+        Err(Error::Status(500))
+    ));
+    time.sleep(INTERVAL);
+    assert!(matches!(
+        adapter.poll_runs(&target()),
+        Err(Error::Run(RunError::Json(_)))
+    ));
+    time.sleep(INTERVAL);
+    let changes = adapter.poll_runs(&target()).unwrap();
+    assert_eq!(changes.len(), 1);
+    let requests = requests.collect();
+    assert!(!requests[0].1.to_ascii_lowercase().contains("if-none-match"));
+    assert!(
+        requests[1]
+            .1
+            .to_ascii_lowercase()
+            .contains("if-none-match: w/\"runs-one\"")
+    );
+    for request in &requests[2..] {
+        assert!(
+            request
+                .1
+                .to_ascii_lowercase()
+                .contains("if-none-match: w/\"runs-two\"")
+        );
+    }
+}
+
+#[test]
+fn req_gh_16_runs_listing_rate_limit_blocks_events_and_jobs() {
+    let failed = runs(&[run_json(5, "completed", Some("failure"))]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", NO_RUNS),
+        (429, 4, "Retry-After: 90\r\n", ""),
+        (200, 5, "", "[]"),
+        (200, 0, "", &failed),
+    ]);
+    adapter.poll_runs(&target()).unwrap();
+    time.sleep(INTERVAL);
+    assert!(matches!(
+        adapter.poll_runs(&target()),
+        Err(Error::Status(429))
+    ));
+    // The secondary wait of the runs listing holds the event feed too.
+    time.sleep(Duration::from_secs(89));
+    assert!(adapter.poll(&target()).unwrap().is_empty());
+    time.sleep(Duration::from_secs(1));
+    adapter.poll(&target()).unwrap();
+    // An exhausted quota skips the jobs listing: the line has no suffix.
+    let changes = adapter.poll_runs(&target()).unwrap();
+    assert_eq!(
+        changes[0].summary,
+        "workflow run Build & Verify (pull_request) completed: failure by sonesuke (run 5)"
+    );
+    let requests = requests.collect();
+    assert_eq!(requests[2].0, 1150);
+    assert_eq!(requests[3].0, 1150);
+}
+
+#[test]
+fn req_gh_17_every_run_change_links_the_run() {
+    let appeared = runs(&[run_json(4, "queued", None)]);
+    let failed = runs(&[run_json(4, "completed", Some("failure"))]);
+    let (mut adapter, time, _requests) = server(vec![
+        (200, 5, "", NO_RUNS),
+        (200, 5, "", &appeared),
+        (200, 5, "", &failed),
+        (200, 5, "", FAILED_JOBS),
+    ]);
+    adapter.poll_runs(&target()).unwrap();
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        time.sleep(INTERVAL);
+        changes.extend(adapter.poll_runs(&target()).unwrap());
+    }
+    assert_eq!(changes.len(), 2);
+    for change in changes {
+        assert_eq!(
+            change.link.as_deref(),
+            Some("https://github.com/owner/repo/actions/runs/4")
+        );
+    }
 }
