@@ -8,12 +8,12 @@ use std::collections::BTreeSet;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1v15::{Signature as Pkcs1v15Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey as _;
+use rsa::sha2::Sha256;
 use rsa::signature::Verifier as _;
 use sha1::Sha1;
-use sha2::Sha256;
 use t3_signal_core::{Change, Source, SourceState, Subscriptions, Target, UtcTimestamp};
 use url::{Host, Url};
 use x509_cert::Certificate;
@@ -292,7 +292,7 @@ pub fn verify_signature_with_pem(
         .subject_public_key_info
         .to_der()
         .map_err(|err| SnsError::InvalidCertificate(err.to_string()))?;
-    let public_key = RsaPublicKey::from_public_key_der(&spki_der)
+    let public_key = PublicKey::from_public_key_der(&spki_der)
         .map_err(|err| SnsError::InvalidCertificate(err.to_string()))?;
 
     let string_to_sign = build_string_to_sign(message);

@@ -1,5 +1,7 @@
 //! Transport tests with a paused Tokio clock and real HTTPS on loopback.
 
+#[path = "common/cert_signer.rs"]
+mod cert_signer;
 mod common;
 #[path = "common/queue.rs"]
 mod queue;
