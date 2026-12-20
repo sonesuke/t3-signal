@@ -33,7 +33,7 @@ t3-signal unsubscribe github owner/repo "$T3CODE_THREAD_ID"
 | Commands and daemon | `T3_SIGNAL_SOCKET`, `HOME` | Unix socket path, defaulting to `$HOME/.t3-signal.sock`. Use a private directory. |
 | T3 Code | `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN` | MCP endpoint and bearer token for delivery. |
 | T3 Code | `T3_MCP_ENVIRONMENT_ID` | Optional linked environment ID. |
-| GitHub | `T3_SIGNAL_GITHUB_TOKEN` | Fine-grained personal access token with repository metadata read access. |
+| GitHub | Optional `T3_SIGNAL_GITHUB_TOKEN` | Any token GitHub accepts for the repository events endpoint. When unset, the daemon runs `gh auth token` and needs `gh` logged in to the repositories it watches. |
 | Microsoft Teams | `T3_SIGNAL_TEAMS_TENANT_ID`, `T3_SIGNAL_TEAMS_CLIENT_ID`, `T3_SIGNAL_TEAMS_CLIENT_SECRET` | Entra application credentials with the Graph application permission `ChannelMessage.Read.All`. |
 | AWS SNS | `T3_SIGNAL_SQS_QUEUE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (or `AWS_DEFAULT_REGION`), optional `AWS_SESSION_TOKEN` | Outside `t3-signal`, subscribe one standard SQS queue to the topics with raw delivery off. The daemon long polls the queue over HTTPS and needs no public endpoint. |
 
