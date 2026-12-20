@@ -1,4 +1,5 @@
 # Behaviors
+
 * [subscribe](subscribe.md) - Expected behavior of `subscribe`, the operation by which a T3 Code thread makes the daemon start notifying it about a source.
 * [unsubscribe](unsubscribe.md) - Expected behavior of `unsubscribe`, the operation by which a T3 Code thread makes the daemon stop notifying it about a source.
 * [list](list.md) - Expected behavior of `list`, the operation by which a T3 Code thread sees its current subscriptions.

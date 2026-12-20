@@ -22,9 +22,9 @@ A T3 Code thread manages its subscriptions with the `subscribe`, `unsubscribe`, 
 
 ### State factor: `daemon`
 
-| Level | Meaning |
-| --- | --- |
-| `reachable` | The command can send the request to the daemon. |
+| Level         | Meaning                                                                                        |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `reachable`   | The command can send the request to the daemon.                                                |
 | `unreachable` | The command cannot send the request to the daemon; the command ends with an operational error. |
 
 ### State factor: `subscriptions`
@@ -35,70 +35,70 @@ A level of `subscriptions` has three parts, separated by commas:
 - `thread has others` when a record other than the key's record has the key's `thread`; `thread has no others` when none has.
 - `target has others` when a record with the key's `source` and `target` has a `thread` other than the key's `thread`; `target has no others` when none has.
 
-| Level | Meaning |
-| --- | --- |
-| `not subscribed, thread has no others, target has no others` | No record has the key's `thread`, and no record has the key's `source` and `target`. |
-| `not subscribed, thread has no others, target has others` | No record has the key's `thread`; a record of another `thread` has the key's `source` and `target`. |
-| `not subscribed, thread has others, target has no others` | The key's `thread` has records, none of them the key's record; no record has the key's `source` and `target`. |
-| `not subscribed, thread has others, target has others` | The key's `thread` has records, none of them the key's record; a record of another `thread` has the key's `source` and `target`. |
-| `subscribed, thread has no others, target has no others` | The key's record is the only record of the key's `thread` and the only record with the key's `source` and `target`. |
-| `subscribed, thread has no others, target has others` | The key's record is the only record of the key's `thread`; a record of another `thread` also has the key's `source` and `target`. |
-| `subscribed, thread has others, target has no others` | The key's `thread` has records besides the key's record; the key's record is the only record with the key's `source` and `target`. |
-| `subscribed, thread has others, target has others` | The key's `thread` has records besides the key's record; a record of another `thread` also has the key's `source` and `target`. |
+| Level                                                        | Meaning                                                                                                                            |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `not subscribed, thread has no others, target has no others` | No record has the key's `thread`, and no record has the key's `source` and `target`.                                               |
+| `not subscribed, thread has no others, target has others`    | No record has the key's `thread`; a record of another `thread` has the key's `source` and `target`.                                |
+| `not subscribed, thread has others, target has no others`    | The key's `thread` has records, none of them the key's record; no record has the key's `source` and `target`.                      |
+| `not subscribed, thread has others, target has others`       | The key's `thread` has records, none of them the key's record; a record of another `thread` has the key's `source` and `target`.   |
+| `subscribed, thread has no others, target has no others`     | The key's record is the only record of the key's `thread` and the only record with the key's `source` and `target`.                |
+| `subscribed, thread has no others, target has others`        | The key's record is the only record of the key's `thread`; a record of another `thread` also has the key's `source` and `target`.  |
+| `subscribed, thread has others, target has no others`        | The key's `thread` has records besides the key's record; the key's record is the only record with the key's `source` and `target`. |
+| `subscribed, thread has others, target has others`           | The key's `thread` has records besides the key's record; a record of another `thread` also has the key's `source` and `target`.    |
 
 - A cell or a requirement that names some parts of a level, such as `not subscribed` or `not subscribed, thread has no others`, stands for every level of `subscriptions` that has those parts.
 
 ### State factor: `source state`
 
-| Level | Meaning |
-| --- | --- |
+| Level       | Meaning                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------- |
 | `unchanged` | The key's `source` did not change at the key's `target` since the daemon last ran `watch-and-notify`. |
-| `changed` | The key's `source` changed at the key's `target` since the daemon last ran `watch-and-notify`. |
+| `changed`   | The key's `source` changed at the key's `target` since the daemon last ran `watch-and-notify`.        |
 
 ### State factor: `post acceptance`
 
-| Level | Meaning |
-| --- | --- |
+| Level           | Meaning                                             |
+| --------------- | --------------------------------------------------- |
 | `accepts posts` | The key's `thread` accepts a posted `notification`. |
 | `rejects posts` | The key's `thread` rejects a posted `notification`. |
 
 ### Argument factor: `source`
 
-| Level | Meaning |
-| --- | --- |
-| `github` | The subscription's source is GitHub. |
-| `aws-sns` | The subscription's source is AWS SNS. |
-| `microsoft-teams` | The subscription's source is Microsoft Teams. |
-| `unknown` | Any other value; the daemon refuses the request. |
+| Level             | Meaning                                          |
+| ----------------- | ------------------------------------------------ |
+| `github`          | The subscription's source is GitHub.             |
+| `aws-sns`         | The subscription's source is AWS SNS.            |
+| `microsoft-teams` | The subscription's source is Microsoft Teams.    |
+| `unknown`         | Any other value; the daemon refuses the request. |
 
 ### Argument factor: `target`
 
-| Level | Meaning |
-| --- | --- |
+| Level       | Meaning                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------ |
 | `non-empty` | A non-empty string identifying what is watched, for example `owner/repo`, an SNS topic ARN, or a team and channel. |
-| `empty` | The empty string; the daemon refuses the request. |
+| `empty`     | The empty string; the daemon refuses the request.                                                                  |
 
 ### Argument factor: `thread`
 
-| Level | Meaning |
-| --- | --- |
-| `thread id` | The T3 Code thread id that receives notifications, given explicitly. |
-| `omitted` | The calling T3 Code thread, resolved from the T3 Code environment. An omitted `thread` that cannot be resolved fails the guard. |
+| Level       | Meaning                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `thread id` | The T3 Code thread id that receives notifications, given explicitly.                                                            |
+| `omitted`   | The calling T3 Code thread, resolved from the T3 Code environment. An omitted `thread` that cannot be resolved fails the guard. |
 
 ## Guard
 
 ### Operation: `unsubscribe`
 
-| Condition | Must hold |
-| --- | --- |
-| `daemon` | `reachable` or `unreachable` |
-| `subscriptions` | any of its eight levels |
-| `source state` | `unchanged` or `changed` |
-| `post acceptance` | `accepts posts` or `rejects posts` |
-| `source` | `github`, `aws-sns`, `microsoft-teams`, or `unknown` |
-| `target` | `non-empty` or `empty` |
-| `thread` | `thread id`; or `omitted` and resolved to a T3 Code thread id from the T3 Code environment |
-| the key | when `source` is `github`, `aws-sns`, or `microsoft-teams` and `target` is `non-empty`: the resolved `thread`, the `source`, and the `target` are the key's `thread`, `source`, and `target` |
+| Condition         | Must hold                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon`          | `reachable` or `unreachable`                                                                                                                                                                 |
+| `subscriptions`   | any of its eight levels                                                                                                                                                                      |
+| `source state`    | `unchanged` or `changed`                                                                                                                                                                     |
+| `post acceptance` | `accepts posts` or `rejects posts`                                                                                                                                                           |
+| `source`          | `github`, `aws-sns`, `microsoft-teams`, or `unknown`                                                                                                                                         |
+| `target`          | `non-empty` or `empty`                                                                                                                                                                       |
+| `thread`          | `thread id`; or `omitted` and resolved to a T3 Code thread id from the T3 Code environment                                                                                                   |
+| the key           | when `source` is `github`, `aws-sns`, or `microsoft-teams` and `target` is `non-empty`: the resolved `thread`, the `source`, and the `target` are the key's `thread`, `source`, and `target` |
 
 - `unsubscribe` runs under these conditions. An `omitted` `thread` that cannot be resolved fails the guard, and `unsubscribe` has no expected value for it.
 - A request whose resolved `thread`, `source`, and `target` are not the key's is read for the key made of them.
@@ -107,13 +107,13 @@ A level of `subscriptions` has three parts, separated by commas:
 
 ### Operation: `unsubscribe`
 
-| `daemon` | `subscriptions` | `source state` | `post acceptance` | `source` | `target` | `thread` | `exit status` | `standard output` | `standard error` | `state after` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `reachable` | `subscribed` | any level | any level | `github`, `aws-sns`, or `microsoft-teams` | `non-empty` | `thread id` or `omitted` | `0` | `unsubscribed <source> <target>` | empty | `subscriptions` becomes the level with `not subscribed` in place of `subscribed`; every other factor unchanged |
-| `reachable` | `not subscribed` | any level | any level | `github`, `aws-sns`, or `microsoft-teams` | `non-empty` | `thread id` or `omitted` | `1` | empty | `no subscription <source> <target>` | every factor unchanged |
-| `reachable` | any level | any level | any level | `unknown` | `non-empty` or `empty` | `thread id` or `omitted` | `2` | empty | `refused diagnostic` | every factor unchanged |
-| `reachable` | any level | any level | any level | `github`, `aws-sns`, or `microsoft-teams` | `empty` | `thread id` or `omitted` | `2` | empty | `refused diagnostic` | every factor unchanged |
-| `unreachable` | any level | any level | any level | any level | any level | `thread id` or `omitted` | `2` | empty | `operational error diagnostic` | every factor unchanged |
+| `daemon`      | `subscriptions`  | `source state` | `post acceptance` | `source`                                  | `target`               | `thread`                 | `exit status` | `standard output`                | `standard error`                    | `state after`                                                                                                  |
+| ------------- | ---------------- | -------------- | ----------------- | ----------------------------------------- | ---------------------- | ------------------------ | ------------- | -------------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `reachable`   | `subscribed`     | any level      | any level         | `github`, `aws-sns`, or `microsoft-teams` | `non-empty`            | `thread id` or `omitted` | `0`           | `unsubscribed <source> <target>` | empty                               | `subscriptions` becomes the level with `not subscribed` in place of `subscribed`; every other factor unchanged |
+| `reachable`   | `not subscribed` | any level      | any level         | `github`, `aws-sns`, or `microsoft-teams` | `non-empty`            | `thread id` or `omitted` | `1`           | empty                            | `no subscription <source> <target>` | every factor unchanged                                                                                         |
+| `reachable`   | any level        | any level      | any level         | `unknown`                                 | `non-empty` or `empty` | `thread id` or `omitted` | `2`           | empty                            | `refused diagnostic`                | every factor unchanged                                                                                         |
+| `reachable`   | any level        | any level      | any level         | `github`, `aws-sns`, or `microsoft-teams` | `empty`                | `thread id` or `omitted` | `2`           | empty                            | `refused diagnostic`                | every factor unchanged                                                                                         |
+| `unreachable` | any level        | any level      | any level         | any level                                 | any level              | `thread id` or `omitted` | `2`           | empty                            | `operational error diagnostic`      | every factor unchanged                                                                                         |
 
 - A cell that lists several levels stands for one combination per listed level, with the same expected value for each. A cell that says any level stands for every level of that factor.
 - `omitted` in a `thread` cell is `omitted` and resolved. `<source>` and `<target>` are the values of `source` and `target`.
