@@ -14,7 +14,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use detection::DetectionError;
-use detection::{History, Response};
+use detection::{History, Pull, Response};
 use t3_signal_core::{Change, Target, UtcTimestamp};
 use ureq::http::{HeaderMap, HeaderValue};
 pub use workflow::RunError;
@@ -71,7 +71,16 @@ impl Clock for Instant {
 }
 
 #[derive(Default)]
+struct PullCache {
+    next: Duration,
+    etag: Option<String>,
+    pull: Option<Pull>,
+    failed: bool,
+}
+
+#[derive(Default)]
 struct Repository {
+    pulls: BTreeMap<u64, PullCache>,
     history: History,
     next: Duration,
     runs: RunHistory,
@@ -212,7 +221,65 @@ impl Adapter {
         let etag = etag_header(response.headers())?;
         let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
         let repository = self.repositories.entry(target.clone()).or_default();
-        Ok(repository.history.detect(target, fetched, etag, at)?)
+        let events = repository.history.new_events(fetched, etag)?;
+        // Even a slow round must never retry a failed lookup.
+        let mut round = BTreeMap::new();
+        let mut changes = Vec::with_capacity(events.len());
+        for event in events {
+            let pull = event.pull_number().and_then(|number| {
+                round
+                    .entry(number)
+                    .or_insert_with(|| self.pull(target, number))
+                    .as_ref()
+            });
+            changes.push(event.change(target, at, pull));
+        }
+        Ok(changes)
+    }
+
+    fn pull(&mut self, target: &Target, number: u64) -> Option<Pull> {
+        let now = self.clock.elapsed();
+        let cache = self
+            .repositories
+            .entry(target.clone())
+            .or_default()
+            .pulls
+            .entry(number)
+            .or_default();
+        if now < cache.next {
+            return if cache.failed {
+                None
+            } else {
+                cache.pull.clone()
+            };
+        }
+        if now < self.resume {
+            return None;
+        }
+        cache.next = now.saturating_add(INTERVAL);
+        cache.failed = true;
+        let etag = cache.etag.clone();
+        let url = format!("{}/repos/{}/pulls/{number}", self.base, target.as_str());
+        // A transport or validation failure costs only the title. Keep the last
+        // successful validator and body together for a later conditional GET.
+        let (mut response, next) = self.request(&url, etag.as_deref(), false).ok()?;
+        let cache = self.repositories.get_mut(target)?.pulls.get_mut(&number)?;
+        cache.next = next;
+        let validator = etag_header(response.headers()).ok()?;
+        match response.status().as_u16() {
+            200 => {
+                let pull: Pull = serde_json::from_slice(&body(&mut response).ok()?).ok()?;
+                if pull.number != number {
+                    return None;
+                }
+                cache.pull = Some(pull);
+                cache.etag = validator;
+            }
+            304 if etag.is_some() => cache.etag = validator.or(etag),
+            _ => return None,
+        }
+        cache.failed = false;
+        cache.pull.clone()
     }
 
     /// One non-waiting scheduling decision for the workflow runs listing,
@@ -280,7 +347,15 @@ impl Adapter {
         url: &str,
         etag: Option<&str>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Duration), Error> {
-        let mut retried = false;
+        self.request(url, etag, true)
+    }
+
+    fn request(
+        &mut self,
+        url: &str,
+        etag: Option<&str>,
+        mut refresh_token: bool,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Duration), Error> {
         loop {
             let mut request = self
                 .http
@@ -302,12 +377,12 @@ impl Adapter {
             let interval = seconds(headers, "x-poll-interval")?.unwrap_or_default();
             let next = received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
             if status == 401
-                && !retried
+                && refresh_token
                 && wait.is_zero()
                 && let TokenSource::GhCli { path } = &self.token_source
             {
                 self.authorization = read_gh_token(path.as_deref())?;
-                retried = true;
+                refresh_token = false;
                 continue;
             }
             return Ok((response, next));

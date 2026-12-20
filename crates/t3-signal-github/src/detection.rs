@@ -47,8 +47,33 @@ fn word<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     })
 }
 
+#[derive(Clone, Deserialize)]
+pub(crate) struct Pull {
+    pub number: u64,
+    pub title: String,
+}
+
 impl Event {
-    fn description(&self) -> (String, Option<String>) {
+    pub fn pull_number(&self) -> Option<u64> {
+        let pull = self.payload.get("pull_request")?.as_object()?;
+        self.payload
+            .get("number")
+            .or_else(|| pull.get("number"))?
+            .as_u64()
+    }
+
+    pub fn change(&self, target: &Target, noticed_at: UtcTimestamp, pull: Option<&Pull>) -> Change {
+        let (summary, link) = self.description(target.as_str(), pull);
+        Change {
+            source: Source::Github,
+            target: target.clone(),
+            summary,
+            link,
+            noticed_at,
+        }
+    }
+
+    fn description(&self, repo: &str, pull: Option<&Pull>) -> (String, Option<String>) {
         let mut line = self.kind.clone();
         let payload = &self.payload;
         let mut link = None;
@@ -69,24 +94,29 @@ impl Event {
                 }
                 line.push_str(&format!(" {n} {unit}"));
             }
-            link = word(payload, "compare");
-        } else if let Some(subject) = ["issue", "pull_request"]
-            .into_iter()
-            .filter_map(|key| payload.get(key))
-            .find(|value| value.is_object())
-        {
+            link = word(payload, "compare").map(str::to_owned);
+        } else if payload["issue"].is_object() || payload["pull_request"].is_object() {
+            let (number, title) =
+                if let Some(issue) = payload.get("issue").filter(|v| v.is_object()) {
+                    link = word(issue, "html_url").map(str::to_owned);
+                    (issue["number"].as_u64(), issue["title"].as_str())
+                } else {
+                    let number = self.pull_number();
+                    link = number.map(|n| format!("https://github.com/{repo}/pull/{n}"));
+                    (
+                        number,
+                        pull.filter(|p| Some(p.number) == number)
+                            .map(|p| p.title.as_str()),
+                    )
+                };
             if let Some(action) = word(payload, "action") {
                 line.push('.');
                 line.push_str(action);
             }
-            if let Some(number) = subject.get("number").and_then(Value::as_u64) {
+            if let Some(number) = number {
                 line.push_str(&format!(" #{number}"));
             }
-            if let Some(title) = subject
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(title) = title.filter(|s| !s.is_empty()) {
                 line.push(' ');
                 line.push_str(
                     &title
@@ -94,16 +124,15 @@ impl Event {
                         .replace(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'], " "),
                 );
             }
-            link = word(subject, "html_url");
         }
         line.push_str(&format!(" by {} (event {})", self.actor.login, self.id));
-        (line, link.map(str::to_owned))
+        (line, link)
     }
 }
 
 impl History {
-    /// Validate the entire batch before committing either the validator or the IDs.
-    /// The first snapshot establishes a baseline, even if it contains no events.
+    /// The CLI test feed has no pull request endpoint.
+    #[cfg(test)]
     pub fn detect(
         &mut self,
         target: &Target,
@@ -111,6 +140,20 @@ impl History {
         etag: Option<String>,
         noticed_at: UtcTimestamp,
     ) -> Result<Vec<Change>, DetectionError> {
+        Ok(self
+            .new_events(response, etag)?
+            .iter()
+            .map(|event| event.change(target, noticed_at, None))
+            .collect())
+    }
+
+    /// Validate the entire batch before committing either the validator or the IDs.
+    /// The first snapshot establishes a baseline, even if it contains no events.
+    pub fn new_events(
+        &mut self,
+        response: Response,
+        etag: Option<String>,
+    ) -> Result<Vec<Event>, DetectionError> {
         let Response::Events(events) = response else {
             if self.etag.is_none() {
                 return Err(DetectionError::UnexpectedNotModified);
@@ -133,14 +176,7 @@ impl History {
         let mut changes = Vec::new();
         for event in events.into_iter().rev() {
             if self.seen.insert(event.id.clone()) && self.initialized {
-                let (summary, link) = event.description();
-                changes.push(Change {
-                    source: Source::Github,
-                    target: target.clone(),
-                    summary,
-                    link,
-                    noticed_at,
-                });
+                changes.push(event);
             }
         }
         self.initialized = true;
@@ -160,7 +196,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            event.description(),
+            event.description("owner/repo", None),
             (
                 format!("{expected} by octocat (event 42)"),
                 link.map(str::to_owned)
@@ -168,11 +204,11 @@ mod tests {
         );
     }
 
-    fn check_subject(kind: &str, key: &str, action: &str) {
+    fn check_subject(kind: &str, action: &str) {
         let url = "https://github.com/owner/repo/issues/7";
         check(
             kind,
-            json!({"action": action, (key): {"number": 7, "title": "Fix it", "html_url": url}}),
+            json!({"action": action, "issue": {"number": 7, "title": "Fix it", "html_url": url}}),
             &format!("{kind}.{action} #7 Fix it"),
             Some(url),
         );
@@ -180,27 +216,71 @@ mod tests {
 
     #[test]
     fn issues_event() {
-        check_subject("IssuesEvent", "issue", "opened");
+        check_subject("IssuesEvent", "opened");
     }
 
     #[test]
     fn issue_comment_event() {
-        check_subject("IssueCommentEvent", "issue", "created");
+        check_subject("IssueCommentEvent", "created");
+    }
+
+    fn check_pull(kind: &str, action: &str, fetched: u64, suffix: &str) {
+        let event: Event = serde_json::from_value(json!({
+            "id":"42","type":kind,"actor":{"login":"octocat"},
+            "payload":{"action":action,"number":7,"pull_request":{"number":7}}
+        }))
+        .unwrap();
+        let pull = Pull {
+            number: fetched,
+            title: "Fix\nit".into(),
+        };
+        assert_eq!(
+            event.description("owner/repo", Some(&pull)),
+            (
+                format!("{kind}.{action} #7{suffix} by octocat (event 42)"),
+                Some("https://github.com/owner/repo/pull/7".into())
+            )
+        );
     }
 
     #[test]
     fn pull_request_event() {
-        check_subject("PullRequestEvent", "pull_request", "closed");
+        check_pull("PullRequestEvent", "closed", 7, " Fix it");
     }
 
     #[test]
     fn pull_request_review_event() {
-        check_subject("PullRequestReviewEvent", "pull_request", "submitted");
+        check_pull("PullRequestReviewEvent", "submitted", 7, " Fix it");
     }
 
     #[test]
     fn pull_request_review_comment_event() {
-        check_subject("PullRequestReviewCommentEvent", "pull_request", "edited");
+        check_pull("PullRequestReviewCommentEvent", "edited", 7, " Fix it");
+    }
+
+    #[test]
+    fn mismatched_pull() {
+        check_pull("PullRequestEvent", "opened", 8, "");
+    }
+
+    #[test]
+    fn missing_pull_number() {
+        check(
+            "PullRequestEvent",
+            json!({"action":"opened","pull_request":{}}),
+            "PullRequestEvent.opened",
+            None,
+        );
+    }
+
+    #[test]
+    fn payload_number_takes_precedence() {
+        check(
+            "PullRequestEvent",
+            json!({"number":7,"pull_request":{"number":8}}),
+            "PullRequestEvent #7",
+            Some("https://github.com/owner/repo/pull/7"),
+        );
     }
 
     #[test]
@@ -254,12 +334,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_title() {
+    fn failed_or_timed_out_lookup() {
         check(
             "PullRequestEvent",
-            json!({"pull_request":{"number":7,"html_url":"https://h/7"}}),
+            json!({"action":"opened","number":7,"pull_request":{"number":7}}),
+            "PullRequestEvent.opened #7",
+            Some("https://github.com/owner/repo/pull/7"),
+        );
+    }
+
+    #[test]
+    fn nested_number_without_title() {
+        check(
+            "PullRequestEvent",
+            json!({"pull_request":{"number":7}}),
             "PullRequestEvent #7",
-            Some("https://h/7"),
+            Some("https://github.com/owner/repo/pull/7"),
         );
     }
 
