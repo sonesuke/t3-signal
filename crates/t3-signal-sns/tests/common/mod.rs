@@ -7,15 +7,16 @@ use std::str::FromStr as _;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::cert_signer::CertSigner;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::rngs::OsRng;
-use rsa::RsaPrivateKey;
+use rand::rngs::SysRng;
+use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
+use rsa::sha2::Sha256;
 use rsa::signature::{SignatureEncoding as _, Signer as _};
 use serde_json::{Map, Value};
 use sha1::Sha1;
-use sha2::Sha256;
 use t3_signal_core::{Source, Target, UtcTimestamp};
 use t3_signal_sns::{
     ConfirmationMessage, MessageAttribute, NotificationMessage, SignatureVersion, SnsMessage,
@@ -27,7 +28,6 @@ use x509_cert::der::asn1::UtcTime;
 use x509_cert::der::pem::LineEnding;
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use x509_cert::time::{Time, Validity};
 
 pub const TOPIC_A: &str = "arn:aws:sns:us-east-1:123456789012:t3-signal-alerts";
@@ -43,7 +43,7 @@ pub const NOW_SECS: u64 = 1_767_225_600;
 pub const NOW_ISO: &str = "2026-01-01T00:00:00.000Z";
 
 pub struct TestIdentity {
-    pub private_key: RsaPrivateKey,
+    pub private_key: PrivateKey,
     pub cert_pem: Vec<u8>,
 }
 
@@ -94,20 +94,17 @@ pub fn wrong_subject_identity() -> &'static TestIdentity {
 }
 
 fn generate_identity(subject_dn: &str, not_before_secs: u64, not_after_secs: u64) -> TestIdentity {
-    let mut rng = OsRng;
-    let private_key = RsaPrivateKey::new(&mut rng, 1024).expect("generate 1024-bit RSA test key");
+    let private_key = PrivateKey::new(&mut SysRng, 1024).expect("generate 1024-bit RSA test key");
     build_identity_with_key(private_key, subject_dn, not_before_secs, not_after_secs)
 }
 
 fn build_identity_with_key(
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
     subject_dn: &str,
     not_before_secs: u64,
     not_after_secs: u64,
 ) -> TestIdentity {
-    let signing_key = SigningKey::<Sha256>::new(private_key.clone());
-    let spki = SubjectPublicKeyInfoOwned::from_key(private_key.to_public_key())
-        .expect("encode test public key SPKI");
+    let signer = CertSigner::new(&private_key);
     let subject = Name::from_str(subject_dn).expect("parse test subject DN");
     let validity = Validity {
         not_before: Time::UtcTime(
@@ -120,9 +117,15 @@ fn build_identity_with_key(
         ),
     };
     let serial = SerialNumber::from(1u32);
-    let builder =
-        CertificateBuilder::new(Profile::Root, serial, validity, subject, spki, &signing_key)
-            .expect("create certificate builder");
+    let builder = CertificateBuilder::new(
+        Profile::Root,
+        serial,
+        validity,
+        subject,
+        signer.spki(),
+        &signer,
+    )
+    .expect("create certificate builder");
     let cert = builder.build().expect("sign self-signed test X.509 cert");
     let cert_pem = cert
         .to_pem(LineEnding::LF)

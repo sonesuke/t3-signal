@@ -1,5 +1,7 @@
 //! Pure unit/integration tests on values (no I/O, no network, no clock, no environment).
 
+#[path = "common/cert_signer.rs"]
+mod cert_signer;
 mod common;
 
 use common::{

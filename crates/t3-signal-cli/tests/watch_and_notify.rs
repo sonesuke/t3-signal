@@ -7,6 +7,8 @@ mod cli;
 #[path = "watch/endpoints.rs"]
 mod endpoints;
 
+#[path = "../../t3-signal-sns/tests/common/cert_signer.rs"]
+mod cert_signer;
 #[path = "../../t3-signal-t3code/tests/fake_mcp/mod.rs"]
 mod fake_mcp;
 #[path = "../../t3-signal-sns/tests/common/queue.rs"]

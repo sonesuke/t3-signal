@@ -14,7 +14,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use rsa::{RsaPrivateKey, pkcs1v15::SigningKey, pkcs8::EncodePrivateKey};
+use rsa::{PrivateKey, pkcs8::EncodePrivateKey};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -29,9 +29,10 @@ use x509_cert::{
     der::{Encode, asn1::Ia5String},
     ext::pkix::{SubjectAltName, name::GeneralName},
     name::Name,
-    spki::SubjectPublicKeyInfoOwned,
     time::Validity,
 };
+
+use crate::cert_signer::CertSigner;
 
 pub const HOST: &str = "sqs.us-east-1.amazonaws.com";
 pub const URL: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/alerts";
@@ -39,8 +40,8 @@ pub const URL: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/alerts";
 fn tls() -> &'static (TlsAcceptor, Vec<u8>) {
     static TLS: OnceLock<(TlsAcceptor, Vec<u8>)> = OnceLock::new();
     TLS.get_or_init(|| {
-        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
-        let signing = SigningKey::<sha2::Sha256>::new(key.clone());
+        let key = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
+        let signer = CertSigner::new(&key);
         let subject: Name = format!("CN={HOST}").parse().unwrap();
         let profile = Profile::Leaf {
             issuer: subject.clone(),
@@ -52,8 +53,8 @@ fn tls() -> &'static (TlsAcceptor, Vec<u8>) {
             1u32.into(),
             Validity::from_now(Duration::from_secs(3600)).unwrap(),
             subject,
-            SubjectPublicKeyInfoOwned::from_key(key.to_public_key()).unwrap(),
-            &signing,
+            signer.spki(),
+            &signer,
         )
         .unwrap();
         builder
