@@ -918,3 +918,125 @@ fn req_gh_17_every_run_change_links_the_run() {
         );
     }
 }
+
+fn pull_events(ids: &[u64]) -> String {
+    serde_json::to_string(
+        &ids.iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id.to_string(), "type":"PullRequestEvent", "actor":{"login":"octocat"},
+                    "payload":{"action":"opened","number":7,"pull_request":{"number":7}}
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn conditional_pull_lookup_once_per_number_reuses_title_on_304() {
+    let (mut adapter, time, requests) = server(vec![
+        (200, 9, "", &pull_events(&[1])),
+        (200, 8, "", &pull_events(&[3, 2])),
+        (200, 7, "ETag: v1\r\n", r#"{"number":7,"title":"Fix it"}"#),
+        (200, 6, "", &pull_events(&[4])),
+        (304, 5, "ETag: v2\r\n", ""),
+        (200, 4, "", &pull_events(&[5])),
+        (500, 3, "", ""),
+    ]);
+    assert!(adapter.poll(&target()).unwrap().is_empty());
+    for ids in [&[2, 3][..], &[4]] {
+        time.sleep(INTERVAL);
+        let changes = adapter.poll(&target()).unwrap();
+        assert_eq!(changes.len(), ids.len());
+        for (change, id) in changes.iter().zip(ids) {
+            assert_eq!(
+                change.summary,
+                format!("PullRequestEvent.opened #7 Fix it by octocat (event {id})")
+            );
+            assert_eq!(
+                change.link.as_deref(),
+                Some("https://github.com/owner/repo/pull/7")
+            );
+        }
+    }
+    time.sleep(INTERVAL);
+    assert_eq!(
+        adapter.poll(&target()).unwrap()[0].summary,
+        "PullRequestEvent.opened #7 by octocat (event 5)"
+    );
+    let log = requests.collect();
+    for (index, validator) in [(2, None), (4, Some("v1")), (6, Some("v2"))] {
+        let request = log[index].1.to_ascii_lowercase();
+        assert!(request.starts_with("get /repos/owner/repo/pulls/7 http/1.1"));
+        assert!(request.contains("authorization: bearer github_pat_test"));
+        assert_eq!(
+            request
+                .lines()
+                .find_map(|line| line.strip_prefix("if-none-match: ")),
+            validator
+        );
+    }
+}
+
+#[test]
+fn failed_or_mismatched_pull_keeps_both_changes_and_links() {
+    for reply in [
+        (500, 5, "", ""),
+        (200, 5, "", r#"{"number":8,"title":"Wrong"}"#),
+        (200, 5, "", "bad json"),
+    ] {
+        let (mut adapter, time, requests) = server(vec![
+            (200, 7, "", "[]"),
+            (200, 6, "", &pull_events(&[2, 1])),
+            reply,
+            (200, 4, "", EVENT),
+        ]);
+        adapter.poll(&target()).unwrap();
+        time.sleep(INTERVAL);
+        let changes = adapter.poll(&target()).unwrap();
+        assert_eq!(changes.len(), 2);
+        for (change, id) in changes.iter().zip(1..=2) {
+            assert_eq!(
+                change.summary,
+                format!("PullRequestEvent.opened #7 by octocat (event {id})")
+            );
+            assert_eq!(
+                change.link.as_deref(),
+                Some("https://github.com/owner/repo/pull/7")
+            );
+        }
+        time.sleep(INTERVAL);
+        assert_eq!(adapter.poll(&target()).unwrap().len(), 1);
+        assert!(
+            requests.collect()[3]
+                .1
+                .starts_with("GET /repos/owner/repo/events")
+        );
+    }
+}
+
+#[test]
+fn pull_lookup_observes_per_number_and_shared_deadlines() {
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", r#"{"number":7,"title":"First"}"#),
+        (429, 4, "Retry-After: 90\r\n", ""),
+        (200, 3, "", r#"{"number":7,"title":"Updated"}"#),
+    ]);
+    assert_eq!(adapter.pull(&target(), 7).unwrap().title, "First");
+    time.sleep(Duration::from_secs(59));
+    assert_eq!(adapter.pull(&target(), 7).unwrap().title, "First");
+    assert!(adapter.pull(&target(), 8).is_none());
+    time.sleep(Duration::from_secs(89));
+    assert!(adapter.pull(&target(), 7).is_none());
+    time.sleep(Duration::from_secs(1));
+    assert_eq!(adapter.pull(&target(), 7).unwrap().title, "Updated");
+    assert_eq!(
+        requests
+            .collect()
+            .into_iter()
+            .map(|(time, _)| time)
+            .collect::<Vec<_>>(),
+        [1000, 1059, 1149]
+    );
+}
