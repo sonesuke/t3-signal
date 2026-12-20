@@ -22,9 +22,9 @@ The state is read for one key: a T3 Code thread id, a source (`github`, `aws-sns
 
 ### State factor: `daemon`
 
-| Level | Meaning |
-| --- | --- |
-| `reachable` | The command can send the request to the daemon. |
+| Level         | Meaning                                                                                        |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `reachable`   | The command can send the request to the daemon.                                                |
 | `unreachable` | The command cannot send the request to the daemon; the command ends with an operational error. |
 
 ### State factor: `subscriptions`
@@ -35,30 +35,30 @@ A level of `subscriptions` has three parts, separated by commas:
 - `thread has others` when a record other than the key's record has the key's `thread`; `thread has no others` when none has.
 - `target has others` when a record with the key's `source` and `target` has a `thread` other than the key's `thread`; `target has no others` when none has.
 
-| Level | Meaning |
-| --- | --- |
-| `not subscribed, thread has no others, target has no others` | No record has the key's `thread`, and no record has the key's `source` and `target`. |
-| `not subscribed, thread has no others, target has others` | No record has the key's `thread`; a record of another `thread` has the key's `source` and `target`. |
-| `not subscribed, thread has others, target has no others` | The key's `thread` has records, none of them the key's record; no record has the key's `source` and `target`. |
-| `not subscribed, thread has others, target has others` | The key's `thread` has records, none of them the key's record; a record of another `thread` has the key's `source` and `target`. |
-| `subscribed, thread has no others, target has no others` | The key's record is the only record of the key's `thread` and the only record with the key's `source` and `target`. |
-| `subscribed, thread has no others, target has others` | The key's record is the only record of the key's `thread`; a record of another `thread` also has the key's `source` and `target`. |
-| `subscribed, thread has others, target has no others` | The key's `thread` has records besides the key's record; the key's record is the only record with the key's `source` and `target`. |
-| `subscribed, thread has others, target has others` | The key's `thread` has records besides the key's record; a record of another `thread` also has the key's `source` and `target`. |
+| Level                                                        | Meaning                                                                                                                            |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `not subscribed, thread has no others, target has no others` | No record has the key's `thread`, and no record has the key's `source` and `target`.                                               |
+| `not subscribed, thread has no others, target has others`    | No record has the key's `thread`; a record of another `thread` has the key's `source` and `target`.                                |
+| `not subscribed, thread has others, target has no others`    | The key's `thread` has records, none of them the key's record; no record has the key's `source` and `target`.                      |
+| `not subscribed, thread has others, target has others`       | The key's `thread` has records, none of them the key's record; a record of another `thread` has the key's `source` and `target`.   |
+| `subscribed, thread has no others, target has no others`     | The key's record is the only record of the key's `thread` and the only record with the key's `source` and `target`.                |
+| `subscribed, thread has no others, target has others`        | The key's record is the only record of the key's `thread`; a record of another `thread` also has the key's `source` and `target`.  |
+| `subscribed, thread has others, target has no others`        | The key's `thread` has records besides the key's record; the key's record is the only record with the key's `source` and `target`. |
+| `subscribed, thread has others, target has others`           | The key's `thread` has records besides the key's record; a record of another `thread` also has the key's `source` and `target`.    |
 
 - A cell or a requirement that names some parts of a level, such as `not subscribed` or `not subscribed, thread has no others`, stands for every level of `subscriptions` that has those parts.
 
 ### State factor: `source state`
 
-| Level | Meaning |
-| --- | --- |
+| Level       | Meaning                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------- |
 | `unchanged` | The key's `source` did not change at the key's `target` since the daemon last ran `watch-and-notify`. |
-| `changed` | The key's `source` changed at the key's `target` since the daemon last ran `watch-and-notify`. |
+| `changed`   | The key's `source` changed at the key's `target` since the daemon last ran `watch-and-notify`.        |
 
 ### State factor: `post acceptance`
 
-| Level | Meaning |
-| --- | --- |
+| Level           | Meaning                                             |
+| --------------- | --------------------------------------------------- |
 | `accepts posts` | The key's `thread` accepts a posted `notification`. |
 | `rejects posts` | The key's `thread` rejects a posted `notification`. |
 
@@ -66,11 +66,11 @@ A level of `subscriptions` has three parts, separated by commas:
 
 ### Operation: `watch-and-notify`
 
-| Condition | Must hold |
-| --- | --- |
-| `daemon` | `reachable` or `unreachable` |
-| `subscriptions` | any of its eight levels |
-| `source state` | `unchanged` or `changed` |
+| Condition         | Must hold                          |
+| ----------------- | ---------------------------------- |
+| `daemon`          | `reachable` or `unreachable`       |
+| `subscriptions`   | any of its eight levels            |
+| `source state`    | `unchanged` or `changed`           |
 | `post acceptance` | `accepts posts` or `rejects posts` |
 
 - The daemon runs `watch-and-notify` on its own for each key. It has no exit status.
@@ -79,14 +79,14 @@ A level of `subscriptions` has three parts, separated by commas:
 
 ### Operation: `watch-and-notify`
 
-| `daemon` | `subscriptions` | `source state` | `post acceptance` | `standard output` | `standard error` | `state after` |
-| --- | --- | --- | --- | --- | --- | --- |
-| any level | `not subscribed, target has no others` | `unchanged` | any level | empty | empty | every factor unchanged |
-| any level | `not subscribed, target has no others` | `changed` | any level | empty | empty | `source state` becomes `unchanged`; every other factor unchanged |
-| any level | `subscribed` or `target has others` | `unchanged` | `accepts posts` or `rejects posts` | empty | empty | every factor unchanged |
-| any level | `subscribed` | `changed` | `accepts posts` | empty | empty | one `notification` delivered in the fixed format to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged |
-| any level | `subscribed` | `changed` | `rejects posts` | empty | `delivery failure line` | delivery retried up to 3 times with exponential backoff, then the failure recorded; the subscription kept; `source state` becomes `unchanged`; every other factor unchanged |
-| any level | `not subscribed, target has others` | `changed` | any level | empty | empty | no `notification` to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged |
+| `daemon`  | `subscriptions`                        | `source state` | `post acceptance`                  | `standard output` | `standard error`        | `state after`                                                                                                                                                               |
+| --------- | -------------------------------------- | -------------- | ---------------------------------- | ----------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| any level | `not subscribed, target has no others` | `unchanged`    | any level                          | empty             | empty                   | every factor unchanged                                                                                                                                                      |
+| any level | `not subscribed, target has no others` | `changed`      | any level                          | empty             | empty                   | `source state` becomes `unchanged`; every other factor unchanged                                                                                                            |
+| any level | `subscribed` or `target has others`    | `unchanged`    | `accepts posts` or `rejects posts` | empty             | empty                   | every factor unchanged                                                                                                                                                      |
+| any level | `subscribed`                           | `changed`      | `accepts posts`                    | empty             | empty                   | one `notification` delivered in the fixed format to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged                                    |
+| any level | `subscribed`                           | `changed`      | `rejects posts`                    | empty             | `delivery failure line` | delivery retried up to 3 times with exponential backoff, then the failure recorded; the subscription kept; `source state` becomes `unchanged`; every other factor unchanged |
+| any level | `not subscribed, target has others`    | `changed`      | any level                          | empty             | empty                   | no `notification` to the key's `thread`; `source state` becomes `unchanged`; every other factor unchanged                                                                   |
 
 - A cell that lists several levels stands for one combination per listed level, with the same expected value for each. A cell that says any level stands for every level of that factor.
 - `unchanged` in `state after` means the factor keeps its level; every factor unchanged means every factor keeps its level.
