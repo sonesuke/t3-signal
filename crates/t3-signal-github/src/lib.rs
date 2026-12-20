@@ -1,9 +1,11 @@
 //! Serial REST polling. Use one adapter for all repositories sharing a credential.
-//! Each target keeps its own validator and event history while continuously watched.
+//! Each target keeps its own validators, event history, and workflow run listing
+//! while continuously watched.
 
 mod detection;
 #[cfg(test)]
 mod tests;
+mod workflow;
 
 use std::collections::BTreeMap;
 use std::env::VarError;
@@ -15,6 +17,8 @@ pub use detection::DetectionError;
 use detection::{History, Response};
 use t3_signal_core::{Change, Target, UtcTimestamp};
 use ureq::http::{HeaderMap, HeaderValue};
+pub use workflow::RunError;
+use workflow::{Report, RunHistory};
 
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -38,6 +42,10 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Detection(#[from] DetectionError),
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error("a GitHub rate limit wait is in force")]
+    Waiting,
     #[error("system time precedes the Unix epoch")]
     Clock(#[from] std::time::SystemTimeError),
 }
@@ -66,6 +74,8 @@ impl Clock for Instant {
 struct Repository {
     history: History,
     next: Duration,
+    runs: RunHistory,
+    runs_next: Duration,
 }
 
 enum TokenSource {
@@ -161,7 +171,8 @@ impl Adapter {
     /// Visit the current targets every minute until the caller returns None.
     /// Supply the complete set of watched repositories each round. A target
     /// absent for a round starts from a fresh baseline when it returns.
-    /// A failed poll leaves the last valid snapshot intact for the next round.
+    /// Each round reports twice per target: the event feed, then the workflow
+    /// runs listing. A failed poll leaves the last valid snapshot intact.
     pub fn run(
         &mut self,
         mut targets: impl FnMut() -> Option<Vec<Target>>,
@@ -171,43 +182,112 @@ impl Adapter {
             self.repositories.retain(|target, _| round.contains(target));
             for target in round {
                 report(&target, self.poll(&target));
+                report(&target, self.poll_runs(&target));
             }
             self.clock.sleep(INTERVAL);
         }
     }
 
-    /// One non-waiting scheduling decision. Returns no changes when a wait is still
-    /// in force. The HTTP request itself is synchronous and bounded by a timeout.
+    /// One non-waiting scheduling decision for the event feed. Returns no
+    /// changes when a wait is still in force. The HTTP request itself is
+    /// synchronous and bounded by a timeout.
     pub fn poll(&mut self, target: &Target) -> Result<Vec<Change>, Error> {
-        let name = target.as_str();
-        let (owner, repo) = name.split_once('/').ok_or(Error::Target)?;
-        for part in [owner, repo] {
-            if matches!(part, "" | "." | "..")
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            {
-                return Err(Error::Target);
-            }
-        }
+        let name = repository(target)?;
         let now = self.clock.elapsed();
-        let (next, etag) = {
-            let repository = self.repositories.entry(target.clone()).or_default();
-            (repository.next, repository.history.etag.clone())
-        };
-        if now < self.resume.max(next) {
+        let repository = self.repositories.entry(target.clone()).or_default();
+        if now < self.resume.max(repository.next) {
             return Ok(Vec::new());
         }
-        self.repositories.entry(target.clone()).or_default().next = now.saturating_add(INTERVAL);
+        repository.next = now.saturating_add(INTERVAL);
+        let etag = repository.history.etag.clone();
 
+        let url = format!("{}/repos/{name}/events?per_page=100", self.base);
+        let (mut response, next) = self.get(&url, etag.as_deref())?;
+        self.repositories.entry(target.clone()).or_default().next = next;
+        let fetched = match response.status().as_u16() {
+            304 => Response::NotModified,
+            200 => Response::Events(serde_json::from_slice(&body(&mut response)?)?),
+            status => return Err(Error::Status(status)),
+        };
+        let etag = etag_header(response.headers())?;
+        let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
+        let repository = self.repositories.entry(target.clone()).or_default();
+        Ok(repository.history.detect(target, fetched, etag, at)?)
+    }
+
+    /// One non-waiting scheduling decision for the workflow runs listing,
+    /// with the validator and rate limit handling of the event feed. A completed
+    /// failing run names its failed jobs from one read of its jobs listing; a
+    /// jobs listing that fails leaves the line without them.
+    pub fn poll_runs(&mut self, target: &Target) -> Result<Vec<Change>, Error> {
+        let name = repository(target)?;
+        let now = self.clock.elapsed();
+        let repository = self.repositories.entry(target.clone()).or_default();
+        if now < self.resume.max(repository.runs_next) {
+            return Ok(Vec::new());
+        }
+        repository.runs_next = now.saturating_add(INTERVAL);
+        let etag = repository.runs.etag.clone();
+
+        let url = format!("{}/repos/{name}/actions/runs?per_page=100", self.base);
+        let (mut response, next) = self.get(&url, etag.as_deref())?;
+        self.repositories
+            .entry(target.clone())
+            .or_default()
+            .runs_next = next;
+        let listing = match response.status().as_u16() {
+            304 => None,
+            200 => Some(workflow::parse_runs(&body(&mut response)?)?),
+            status => return Err(Error::Status(status)),
+        };
+        let etag = etag_header(response.headers())?;
+        let repository = self.repositories.entry(target.clone()).or_default();
+        let found = repository.runs.detect(listing, etag)?;
+        let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
+        let mut changes = Vec::with_capacity(found.len());
+        for (run, report) in found {
+            let failed = (report == Report::Completed && run.names_failed_jobs())
+                .then(|| self.failed_jobs(name, run.id))
+                // A failed jobs listing costs only the suffix.
+                .and_then(Result::ok);
+            let summary = workflow::line(&run, report, failed.as_deref());
+            changes.push(workflow::change(target, &run, summary, at));
+        }
+        Ok(changes)
+    }
+
+    /// Read a run's jobs listing once and return the names of its failed jobs.
+    fn failed_jobs(&mut self, name: &str, run_id: u64) -> Result<Vec<String>, Error> {
+        if self.clock.elapsed() < self.resume {
+            return Err(Error::Waiting);
+        }
+        let url = format!(
+            "{}/repos/{name}/actions/runs/{run_id}/jobs?per_page=100",
+            self.base
+        );
+        let (mut response, _) = self.get(&url, None)?;
+        match response.status().as_u16() {
+            200 => Ok(workflow::parse_failed_jobs(&body(&mut response)?)?),
+            status => Err(Error::Status(status)),
+        }
+    }
+
+    /// One GET under the shared rate limit, retried once with a fresh GitHub
+    /// CLI token after a 401. Returns the response and when the same endpoint
+    /// may be requested next.
+    fn get(
+        &mut self,
+        url: &str,
+        etag: Option<&str>,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Duration), Error> {
         let mut retried = false;
-        let (mut response, status) = loop {
+        loop {
             let mut request = self
                 .http
-                .get(format!("{}/repos/{name}/events?per_page=100", self.base))
+                .get(url)
                 .header("Authorization", self.authorization.clone())
                 .header("Accept", "application/vnd.github+json");
-            if let Some(etag) = &etag {
+            if let Some(etag) = etag {
                 request = request.header("If-None-Match", etag);
             }
             let response = request.call()?;
@@ -220,8 +300,7 @@ impl Adapter {
             self.resume = received.saturating_add(wait);
             validation?;
             let interval = seconds(headers, "x-poll-interval")?.unwrap_or_default();
-            self.repositories.entry(target.clone()).or_default().next =
-                received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
+            let next = received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
             if status == 401
                 && !retried
                 && wait.is_zero()
@@ -231,36 +310,48 @@ impl Adapter {
                 retried = true;
                 continue;
             }
-            break (response, status);
-        };
-        let fetched = match status {
-            304 => Response::NotModified,
-            200 => {
-                let body = response
-                    .body_mut()
-                    .with_config()
-                    .limit(16 * 1024 * 1024)
-                    .read_to_vec()?;
-                Response::Events(serde_json::from_slice(&body)?)
-            }
-            _ => return Err(Error::Status(status)),
-        };
-        let etag = response
-            .headers()
-            .get("etag")
-            .map(|value| {
-                value
-                    .to_str()
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or(Error::Header("etag"))
-            })
-            .transpose()?;
-        let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
-        let repository = self.repositories.entry(target.clone()).or_default();
-        Ok(repository.history.detect(target, fetched, etag, at)?)
+            return Ok((response, next));
+        }
     }
+}
+
+/// The `owner/repo` path of a target, rejecting anything that could change
+/// the request path.
+fn repository(target: &Target) -> Result<&str, Error> {
+    let name = target.as_str();
+    let (owner, repo) = name.split_once('/').ok_or(Error::Target)?;
+    for part in [owner, repo] {
+        if matches!(part, "" | "." | "..")
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(Error::Target);
+        }
+    }
+    Ok(name)
+}
+
+fn body(response: &mut ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, Error> {
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024 * 1024)
+        .read_to_vec()?)
+}
+
+fn etag_header(headers: &HeaderMap) -> Result<Option<String>, Error> {
+    headers
+        .get("etag")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(Error::Header("etag"))
+        })
+        .transpose()
 }
 
 fn authorization_header(token: &str) -> Result<HeaderValue, Error> {

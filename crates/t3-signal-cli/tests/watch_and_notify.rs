@@ -252,7 +252,13 @@ async fn req_watch_02() {
     // The production daemon lacks the AWS secret. No SQS CONNECT reaches the proxy.
     assert_eq!(f.command(&["list", "a"]), "");
     // Without Teams credentials there was no connection to Entra or Graph.
-    assert_eq!(f.github.requests().len(), 1);
+    // GitHub reads both the event feed and the workflow runs listing.
+    assert!(
+        f.github
+            .requests()
+            .iter()
+            .all(|request| request.target == "api.github.com:443")
+    );
     assert!(f.mcp.send_calls().is_empty());
     f.finish("");
 }
