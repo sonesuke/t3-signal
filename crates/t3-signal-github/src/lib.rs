@@ -6,6 +6,9 @@ mod detection;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::env::VarError;
+use std::ffi::{OsStr, OsString};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use detection::DetectionError;
@@ -17,8 +20,12 @@ const INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("T3_SIGNAL_GITHUB_TOKEN must contain a fine-grained personal access token")]
+    #[error("GitHub token is empty or malformed")]
     Token,
+    #[error("failed to execute gh auth token")]
+    GhSpawn(#[source] std::io::Error),
+    #[error("gh auth token exited with status {0}")]
+    GhExit(ExitStatus),
     #[error("expected an owner/repo target")]
     Target,
     #[error("GitHub transport failed")]
@@ -61,9 +68,15 @@ struct Repository {
     next: Duration,
 }
 
+enum TokenSource {
+    Env,
+    GhCli { path: Option<OsString> },
+}
+
 pub struct Adapter {
     http: ureq::Agent,
     authorization: HeaderValue,
+    token_source: TokenSource,
     base: String,
     clock: Box<dyn Clock>,
     resume: Duration,
@@ -71,27 +84,54 @@ pub struct Adapter {
 }
 
 impl Adapter {
-    /// Supply a fine-grained PAT with read access to repository metadata.
+    /// Read the GitHub token from `T3_SIGNAL_GITHUB_TOKEN`, or run `gh auth token`
+    /// when the environment variable is unset.
     pub fn from_env() -> Result<Self, Error> {
-        let token = std::env::var("T3_SIGNAL_GITHUB_TOKEN").map_err(|_| Error::Token)?;
-        Self::new(
-            &token,
+        Self::from_env_with(
+            std::env::var("T3_SIGNAL_GITHUB_TOKEN"),
+            None,
             "https://api.github.com".into(),
             Box::new(Instant::now()),
         )
     }
 
+    fn from_env_with(
+        env_token: Result<String, VarError>,
+        path: Option<OsString>,
+        base: String,
+        clock: Box<dyn Clock>,
+    ) -> Result<Self, Error> {
+        let (authorization, token_source) = match env_token {
+            Ok(token) => (authorization_header(&token)?, TokenSource::Env),
+            Err(VarError::NotPresent) => {
+                (read_gh_token(path.as_deref())?, TokenSource::GhCli { path })
+            }
+            Err(VarError::NotUnicode(_)) => return Err(Error::Token),
+        };
+        Ok(Self::with_authorization(
+            authorization,
+            token_source,
+            base,
+            clock,
+        ))
+    }
+
+    #[cfg(test)]
     fn new(token: &str, base: String, clock: Box<dyn Clock>) -> Result<Self, Error> {
-        // GitHub verifies the credential and its repository permissions.
-        if !token.starts_with("github_pat_")
-            || token == "github_pat_"
-            || token.contains(char::is_whitespace)
-        {
-            return Err(Error::Token);
-        }
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
-        authorization.set_sensitive(true);
+        Ok(Self::with_authorization(
+            authorization_header(token)?,
+            TokenSource::Env,
+            base,
+            clock,
+        ))
+    }
+
+    fn with_authorization(
+        authorization: HeaderValue,
+        token_source: TokenSource,
+        base: String,
+        clock: Box<dyn Clock>,
+    ) -> Self {
         // rustls deprecated ring because it lacks post-quantum key exchange.
         // This client accepts that limitation to build with the CI C compiler
         // without the extra build dependencies of aws-lc-rs.
@@ -107,14 +147,15 @@ impl Adapter {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
-        Ok(Self {
+        Self {
             http: ureq::Agent::new_with_config(config),
             authorization,
+            token_source,
             base,
             clock,
             resume: Duration::ZERO,
             repositories: BTreeMap::new(),
-        })
+        }
     }
 
     /// Visit the current targets every minute until the caller returns None.
@@ -149,31 +190,49 @@ impl Adapter {
                 return Err(Error::Target);
             }
         }
-        let repository = self.repositories.entry(target.clone()).or_default();
         let now = self.clock.elapsed();
-        if now < self.resume.max(repository.next) {
+        let (next, etag) = {
+            let repository = self.repositories.entry(target.clone()).or_default();
+            (repository.next, repository.history.etag.clone())
+        };
+        if now < self.resume.max(next) {
             return Ok(Vec::new());
         }
-        let mut request = self
-            .http
-            .get(format!("{}/repos/{name}/events?per_page=100", self.base))
-            .header("Authorization", self.authorization.clone())
-            .header("Accept", "application/vnd.github+json");
-        if let Some(etag) = &repository.history.etag {
-            request = request.header("If-None-Match", etag);
-        }
-        repository.next = now.saturating_add(INTERVAL);
-        let mut response = request.call()?;
-        let received = self.clock.elapsed();
-        let status = response.status().as_u16();
-        let headers = response.headers();
-        // Record the credential-wide deadline before any body or validator error.
-        let utc = self.clock.utc()?;
-        let (wait, validation) = rate_limit(headers, status, utc);
-        self.resume = received.saturating_add(wait);
-        validation?;
-        let interval = seconds(headers, "x-poll-interval")?.unwrap_or_default();
-        repository.next = received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
+        self.repositories.entry(target.clone()).or_default().next = now.saturating_add(INTERVAL);
+
+        let mut retried = false;
+        let (mut response, status) = loop {
+            let mut request = self
+                .http
+                .get(format!("{}/repos/{name}/events?per_page=100", self.base))
+                .header("Authorization", self.authorization.clone())
+                .header("Accept", "application/vnd.github+json");
+            if let Some(etag) = &etag {
+                request = request.header("If-None-Match", etag);
+            }
+            let response = request.call()?;
+            let received = self.clock.elapsed();
+            let status = response.status().as_u16();
+            let headers = response.headers();
+            // Record the credential-wide deadline before any body or validator error.
+            let utc = self.clock.utc()?;
+            let (wait, validation) = rate_limit(headers, status, utc);
+            self.resume = received.saturating_add(wait);
+            validation?;
+            let interval = seconds(headers, "x-poll-interval")?.unwrap_or_default();
+            self.repositories.entry(target.clone()).or_default().next =
+                received.saturating_add(INTERVAL.max(Duration::from_secs(interval)));
+            if status == 401
+                && !retried
+                && wait.is_zero()
+                && let TokenSource::GhCli { path } = &self.token_source
+            {
+                self.authorization = read_gh_token(path.as_deref())?;
+                retried = true;
+                continue;
+            }
+            break (response, status);
+        };
         let fetched = match status {
             304 => Response::NotModified,
             200 => {
@@ -199,8 +258,33 @@ impl Adapter {
             })
             .transpose()?;
         let at = UtcTimestamp::from_unix_seconds(self.clock.utc()?);
+        let repository = self.repositories.entry(target.clone()).or_default();
         Ok(repository.history.detect(target, fetched, etag, at)?)
     }
+}
+
+fn authorization_header(token: &str) -> Result<HeaderValue, Error> {
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Err(Error::Token);
+    }
+    let mut authorization =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+fn read_gh_token(path: Option<&OsStr>) -> Result<HeaderValue, Error> {
+    let mut command = Command::new("gh");
+    command.args(["auth", "token"]).stdin(Stdio::null());
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command.output().map_err(Error::GhSpawn)?;
+    if !output.status.success() {
+        return Err(Error::GhExit(output.status));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|_| Error::Token)?;
+    authorization_header(stdout.trim())
 }
 
 fn seconds(headers: &HeaderMap, name: &'static str) -> Result<Option<u64>, Error> {

@@ -1,12 +1,55 @@
 use super::*;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 use t3_signal_core::Source;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "t3-signal-github-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write_fake_gh(&self, script: &str) {
+        let gh = self.0.join("gh");
+        fs::write(&gh, script).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn path_env_first(&self) -> OsString {
+        let mut paths = vec![self.0.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(paths).unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Default)]
 struct Paused(Arc<AtomicU64>);
@@ -44,11 +87,10 @@ impl Requests {
     }
 }
 
-fn server(responses: Vec<(u16, u32, &str, &str)>) -> (Adapter, Paused, Requests) {
+fn start_server(responses: Vec<(u16, u32, &str, &str)>) -> (String, Paused, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let time = Paused::default();
-    let adapter = Adapter::new("github_pat_test", base, Box::new(time.clone())).unwrap();
     let clock = time.clone();
     let replies: Vec<_> = responses.into_iter().map(|(status, remaining, extra, body)| {
         format!("HTTP/1.1 {status} Test\r\nConnection: close\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: 1150\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
@@ -67,23 +109,36 @@ fn server(responses: Vec<(u16, u32, &str, &str)>) -> (Adapter, Paused, Requests)
             socket.write_all(reply.as_bytes()).unwrap();
         }
     });
-    (adapter, time, Requests { expected, received })
+    (base, time, Requests { expected, received })
+}
+
+fn server(responses: Vec<(u16, u32, &str, &str)>) -> (Adapter, Paused, Requests) {
+    let (base, time, requests) = start_server(responses);
+    let adapter = Adapter::new("github_pat_test", base, Box::new(time.clone())).unwrap();
+    (adapter, time, requests)
 }
 
 #[test]
-fn req_gh_07_every_request_has_the_pat_and_repository_path() {
-    let (mut adapter, time, requests) = server(vec![(200, 5, "", "[]"); 2]);
-    for _ in 0..2 {
-        adapter.poll(&target()).unwrap();
-        time.sleep(INTERVAL);
-    }
-    for (_, request) in requests.collect() {
-        assert!(request.starts_with("GET /repos/owner/repo/events?per_page=100 HTTP/1.1"));
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("\r\nauthorization: bearer github_pat_test\r\n")
-        );
+fn req_gh_07_every_request_has_the_token_and_repository_path() {
+    for token in [
+        "github_pat_test",
+        "ghp_classic_test",
+        "gho_oauth_test",
+        "ghs_installation_test",
+        "custom_token_without_prefix",
+    ] {
+        let (base, time, requests) = start_server(vec![(200, 5, "", "[]"); 2]);
+        let mut adapter =
+            Adapter::from_env_with(Ok(token.into()), None, base, Box::new(time.clone())).unwrap();
+        for _ in 0..2 {
+            adapter.poll(&target()).unwrap();
+            time.sleep(INTERVAL);
+        }
+        let expected_header = format!("\r\nauthorization: bearer {token}\r\n").to_ascii_lowercase();
+        for (_, request) in requests.collect() {
+            assert!(request.starts_with("GET /repos/owner/repo/events?per_page=100 HTTP/1.1"));
+            assert!(request.to_ascii_lowercase().contains(&expected_header));
+        }
     }
 }
 
@@ -231,17 +286,326 @@ fn returning_target_starts_fresh_after_the_shared_rate_limit_expires() {
 }
 
 #[test]
-fn req_gh_07_rejects_other_token_types_and_empty_or_malformed_pats() {
+fn req_gh_07_rejects_empty_and_whitespace_tokens() {
+    let dir = TempDir::new("invalid-env");
+    let marker = dir.path().join("gh-called");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'gho_should_not_be_used\\n'\n",
+        marker.display()
+    ));
+
     for token in [
         "",
-        "ghp_test",
-        "ghs_test",
-        "github_pat_",
-        "github_pat_bad token",
+        "   ",
+        "ghp_bad token",
+        "ghp_bad\ntoken",
+        " ghp_leading",
+        "ghp_trailing ",
+        "github_pat_bad\ttoken",
     ] {
-        assert!(matches!(
-            Adapter::new(token, String::new(), Box::new(Paused::default())),
-            Err(Error::Token)
-        ));
+        let err = Adapter::from_env_with(
+            Ok(token.into()),
+            Some(dir.path_env_first()),
+            String::new(),
+            Box::new(Paused::default()),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::Token));
+        if !token.trim().is_empty() {
+            assert!(!err.to_string().contains(token));
+            assert!(!format!("{err:?}").contains(token));
+        }
     }
+
+    let non_unicode = Adapter::from_env_with(
+        Err(VarError::NotUnicode(OsString::from("bad"))),
+        Some(dir.path_env_first()),
+        String::new(),
+        Box::new(Paused::default()),
+    );
+    assert!(matches!(non_unicode, Err(Error::Token)));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn req_gh_07_env_token_takes_precedence_over_gh_cli() {
+    let dir = TempDir::new("env-precedence");
+    let marker = dir.path().join("gh-called");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'gho_from_cli\\n'\n",
+        marker.display()
+    ));
+    let (base, time, requests) = start_server(vec![(200, 5, "", "[]")]);
+    let mut adapter = Adapter::from_env_with(
+        Ok("ghp_from_env".into()),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time),
+    )
+    .unwrap();
+    adapter.poll(&target()).unwrap();
+    let requests = requests.collect();
+    assert!(
+        requests[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer ghp_from_env\r\n")
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn req_gh_07_reads_token_from_gh_auth_token_when_env_unset() {
+    let dir = TempDir::new("gh-success");
+    dir.write_fake_gh(
+        "#!/bin/sh\nif [ \"$1\" != \"auth\" ] || [ \"$2\" != \"token\" ] || [ $# -ne 2 ]; then exit 2; fi\nprintf 'ignored stderr\\n' >&2\nprintf '  gho_from_cli_login  \\n'\n",
+    );
+    let (base, time, requests) = start_server(vec![(200, 5, "", "[]")]);
+    let mut adapter = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time),
+    )
+    .unwrap();
+    adapter.poll(&target()).unwrap();
+    let requests = requests.collect();
+    assert!(
+        requests[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_from_cli_login\r\n")
+    );
+}
+
+#[test]
+fn req_gh_07_gh_cli_missing_nonzero_or_empty_is_named_error() {
+    let empty_dir = TempDir::new("gh-missing");
+    let missing = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(empty_dir.path().as_os_str().to_os_string()),
+        String::new(),
+        Box::new(Paused::default()),
+    );
+    assert!(matches!(missing, Err(Error::GhSpawn(_))));
+
+    let nonzero_dir = TempDir::new("gh-nonzero");
+    nonzero_dir.write_fake_gh(
+        "#!/bin/sh\nprintf 'gho_secret_stdout\\n'\nprintf 'gho_secret_stderr\\n' >&2\nexit 1\n",
+    );
+    let nonzero = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(nonzero_dir.path_env_first()),
+        String::new(),
+        Box::new(Paused::default()),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(nonzero, Error::GhExit(_)));
+    assert!(!nonzero.to_string().contains("gho_secret"));
+    assert!(!format!("{nonzero:?}").contains("gho_secret"));
+
+    for output in ["", "   \n"] {
+        let empty_out_dir = TempDir::new("gh-empty-out");
+        empty_out_dir.write_fake_gh(&format!("#!/bin/sh\nprintf '{output}'\n"));
+        let empty = Adapter::from_env_with(
+            Err(VarError::NotPresent),
+            Some(empty_out_dir.path_env_first()),
+            String::new(),
+            Box::new(Paused::default()),
+        );
+        assert!(matches!(empty, Err(Error::Token)));
+    }
+}
+
+#[test]
+fn req_gh_07_re_reads_gh_token_on_401_and_retries_once_in_same_poll() {
+    let dir = TempDir::new("gh-refresh");
+    let count_file = dir.path().join("count");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ncount=$(cat '{}' 2>/dev/null || printf 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{}'\nprintf 'gho_token_%s\\n' \"$count\"\n",
+        count_file.display(),
+        count_file.display()
+    ));
+    let later = EVENT.replace("42", "43");
+    let (base, time, requests) = start_server(vec![
+        (401, 5, "", ""),
+        (200, 5, "", EVENT),
+        (200, 5, "", &later),
+    ]);
+    let mut adapter = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time.clone()),
+    )
+    .unwrap();
+    // First poll gets 401, refreshes via `gh auth token`, and succeeds in the same poll.
+    assert!(adapter.poll(&target()).unwrap().is_empty());
+    time.sleep(INTERVAL);
+    let changes = adapter.poll(&target()).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].summary, "PushEvent by octocat (event 43)");
+
+    let requests = requests.collect();
+    assert_eq!(requests[0].0, 1000);
+    assert_eq!(requests[1].0, 1000);
+    assert_eq!(requests[2].0, 1060);
+    assert!(
+        requests[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_token_1\r\n")
+    );
+    assert!(
+        requests[1]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_token_2\r\n")
+    );
+    assert!(
+        requests[2]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_token_2\r\n")
+    );
+    assert_eq!(fs::read_to_string(count_file).unwrap(), "2");
+}
+
+#[test]
+fn req_gh_07_second_401_fails_poll_without_establishing_baseline() {
+    let dir = TempDir::new("gh-second-401");
+    let count_file = dir.path().join("count");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ncount=$(cat '{}' 2>/dev/null || printf 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{}'\nprintf 'gho_token_%s\\n' \"$count\"\n",
+        count_file.display(),
+        count_file.display()
+    ));
+    let later = EVENT.replace("42", "43");
+    let (base, time, requests) = start_server(vec![
+        (401, 5, "", ""),
+        (401, 5, "", ""),
+        (200, 5, "", EVENT),
+        (200, 5, "", &later),
+    ]);
+    let mut adapter = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time.clone()),
+    )
+    .unwrap();
+    assert!(matches!(adapter.poll(&target()), Err(Error::Status(401))));
+    time.sleep(INTERVAL);
+    // First successful poll establishes the baseline and emits no changes.
+    assert!(adapter.poll(&target()).unwrap().is_empty());
+    time.sleep(INTERVAL);
+    let changes = adapter.poll(&target()).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].summary, "PushEvent by octocat (event 43)");
+
+    let requests = requests.collect();
+    assert_eq!(requests[0].0, 1000);
+    assert_eq!(requests[1].0, 1000);
+    assert_eq!(requests[2].0, 1060);
+    assert!(
+        requests[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_token_1\r\n")
+    );
+    assert!(
+        requests[1]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer gho_token_2\r\n")
+    );
+    assert_eq!(fs::read_to_string(count_file).unwrap(), "2");
+}
+
+#[test]
+fn req_gh_07_env_token_is_not_re_read_on_401() {
+    let dir = TempDir::new("env-401");
+    let marker = dir.path().join("gh-called");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'gho_from_cli\\n'\n",
+        marker.display()
+    ));
+    let (base, time, requests) = start_server(vec![(401, 5, "", "")]);
+    let mut adapter = Adapter::from_env_with(
+        Ok("ghp_fixed_env".into()),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time),
+    )
+    .unwrap();
+    assert!(matches!(adapter.poll(&target()), Err(Error::Status(401))));
+    let requests = requests.collect();
+    assert!(
+        requests[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("\r\nauthorization: bearer ghp_fixed_env\r\n")
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn req_gh_10_401_retry_honors_rate_limits_and_does_not_bypass_waits() {
+    // Retry after 401 receives 429 with Retry-After: subsequent poll must wait 90s.
+    let dir = TempDir::new("gh-401-429");
+    let count_file = dir.path().join("count");
+    dir.write_fake_gh(&format!(
+        "#!/bin/sh\ncount=$(cat '{}' 2>/dev/null || printf 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{}'\nprintf 'gho_token_%s\\n' \"$count\"\n",
+        count_file.display(),
+        count_file.display()
+    ));
+    let (base, time, requests) = start_server(vec![
+        (401, 5, "", ""),
+        (429, 4, "Retry-After: 90\r\n", ""),
+        (200, 5, "", "[]"),
+    ]);
+    let mut adapter = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(dir.path_env_first()),
+        base,
+        Box::new(time.clone()),
+    )
+    .unwrap();
+    assert!(matches!(adapter.poll(&target()), Err(Error::Status(429))));
+    let other = Target::new(Source::Github, "owner/other").unwrap();
+    time.sleep(Duration::from_secs(89));
+    adapter.poll(&other).unwrap();
+    time.sleep(Duration::from_secs(1));
+    adapter.poll(&other).unwrap();
+    let requests = requests.collect();
+    assert_eq!(requests[0].0, 1000);
+    assert_eq!(requests[1].0, 1000);
+    assert_eq!(requests[2].0, 1090);
+
+    // 401 with exhausted primary quota (remaining=0) does not retry immediately
+    // and blocks other targets until after x-ratelimit-reset (1151).
+    let dir_zero = TempDir::new("gh-401-zero");
+    let count_zero = dir_zero.path().join("count");
+    dir_zero.write_fake_gh(&format!(
+        "#!/bin/sh\ncount=$(cat '{}' 2>/dev/null || printf 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{}'\nprintf 'gho_zero_%s\\n' \"$count\"\n",
+        count_zero.display(),
+        count_zero.display()
+    ));
+    let (base, time, requests) = start_server(vec![(401, 0, "", ""), (200, 5, "", "[]")]);
+    let mut adapter = Adapter::from_env_with(
+        Err(VarError::NotPresent),
+        Some(dir_zero.path_env_first()),
+        base,
+        Box::new(time.clone()),
+    )
+    .unwrap();
+    assert!(matches!(adapter.poll(&target()), Err(Error::Status(401))));
+    time.sleep(Duration::from_secs(150));
+    adapter.poll(&other).unwrap();
+    time.sleep(Duration::from_secs(1));
+    adapter.poll(&other).unwrap();
+    assert_eq!(requests.collect()[1].0, 1151);
+    assert_eq!(fs::read_to_string(count_zero).unwrap(), "1");
 }
