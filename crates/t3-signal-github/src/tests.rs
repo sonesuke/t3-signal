@@ -781,6 +781,44 @@ fn req_gh_15_failed_jobs_listing_leaves_the_line_without_the_suffix() {
 }
 
 #[test]
+fn req_gh_16_returning_failed_run_reads_its_jobs_only_once() {
+    let failed = runs(&[run_json(9, "completed", Some("failure"))]);
+    let (mut adapter, time, requests) = server(vec![
+        (200, 5, "", NO_RUNS),
+        (200, 5, "", &failed),
+        (200, 5, "ETag: \"jobs\"\r\n", FAILED_JOBS),
+        (200, 5, "", NO_RUNS),
+        (200, 5, "", &failed),
+    ]);
+    let mut summaries = Vec::new();
+    for _ in 0..4 {
+        summaries.extend(
+            adapter
+                .poll_runs(&target())
+                .unwrap()
+                .into_iter()
+                .map(|change| change.summary),
+        );
+        time.sleep(INTERVAL);
+    }
+    // The run left the listing and returned: one appearance, no second
+    // completion and no second jobs request.
+    assert_eq!(
+        summaries,
+        [
+            "workflow run Build & Verify (pull_request) completed: failure by sonesuke (run 9); failed jobs: test, build",
+            "workflow run Build & Verify (pull_request) failure by sonesuke (run 9)",
+        ]
+    );
+    let requests = requests.collect();
+    let jobs: Vec<_> = requests
+        .iter()
+        .filter(|(_, request)| request.contains("/jobs"))
+        .collect();
+    assert_eq!(jobs.len(), 1);
+}
+
+#[test]
 fn req_gh_16_runs_listing_uses_its_own_validator_and_keeps_listing_on_errors() {
     let first = runs(&[run_json(1, "queued", None)]);
     let done = runs(&[run_json(1, "completed", Some("success"))]);

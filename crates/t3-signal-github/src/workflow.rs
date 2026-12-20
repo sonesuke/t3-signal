@@ -1,7 +1,7 @@
 //! Workflow runs and their jobs as values. Parsing, detection, and the
 //! `<one line>` of a run are pure; the adapter performs the requests.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use t3_signal_core::{Change, Source, Target, UtcTimestamp};
@@ -205,15 +205,20 @@ pub(crate) fn change(
 #[derive(Default)]
 pub(crate) struct RunHistory {
     pub etag: Option<String>,
-    /// Each run of the previous listing, and whether it was read as completed.
-    known: BTreeMap<u64, bool>,
+    /// The run IDs of the previous successful listing.
+    previous: BTreeSet<u64>,
+    /// Every run ID read as completed while the repository is continuously
+    /// watched, also after the run left the listing, so that a run that
+    /// returns is never reported completed, nor its jobs read, a second time.
+    completed: BTreeSet<u64>,
     initialized: bool,
 }
 
 impl RunHistory {
     /// Decide which runs are changes, oldest first. `None` is `304 Not
     /// Modified`. The first listing is the baseline. A run that appears
-    /// already completed is one change.
+    /// already completed is one change. A run that returns to the listing
+    /// after it was read as completed is an appearance, not a completion.
     pub fn detect(
         &mut self,
         listing: Option<Vec<Run>>,
@@ -228,25 +233,26 @@ impl RunHistory {
             }
             return Ok(Vec::new());
         };
-        let mut known = BTreeMap::new();
+        let mut listed = BTreeSet::new();
         let mut changes = Vec::new();
         for run in runs.into_iter().rev() {
-            let previous = self.known.get(&run.id).copied();
-            let completed = previous == Some(true) || run.is_completed();
-            if known.insert(run.id, completed).is_some() {
+            if !listed.insert(run.id) {
                 continue;
             }
-            let report = match previous {
-                None if run.is_completed() => Some(Report::Completed),
-                None => Some(Report::Appeared),
-                Some(false) if run.is_completed() => Some(Report::Completed),
-                Some(_) => None,
+            let appeared = !self.previous.contains(&run.id);
+            let completed = run.is_completed() && self.completed.insert(run.id);
+            let report = if completed {
+                Some(Report::Completed)
+            } else if appeared {
+                Some(Report::Appeared)
+            } else {
+                None
             };
             if let Some(report) = report.filter(|_| self.initialized) {
                 changes.push((run, report));
             }
         }
-        self.known = known;
+        self.previous = listed;
         self.etag = etag;
         self.initialized = true;
         Ok(changes)
@@ -345,6 +351,24 @@ mod tests {
             .detect(Some(vec![run(7, "completed", Some("success"))]), None)
             .unwrap();
         assert_eq!(ids(&found), [(7, Report::Completed)]);
+    }
+
+    #[test]
+    fn req_gh_13_returning_completed_run_is_not_completed_again() {
+        let mut history = RunHistory::default();
+        history.detect(Some(vec![]), None).unwrap();
+        let failed = || Some(vec![run(9, "completed", Some("failure"))]);
+        assert_eq!(
+            ids(&history.detect(failed(), None).unwrap()),
+            [(9, Report::Completed)]
+        );
+        assert!(history.detect(Some(vec![]), None).unwrap().is_empty());
+        // Absent from the previous listing: an appearance, never a second completion.
+        assert_eq!(
+            ids(&history.detect(failed(), None).unwrap()),
+            [(9, Report::Appeared)]
+        );
+        assert!(history.detect(failed(), None).unwrap().is_empty());
     }
 
     #[test]
